@@ -1,6 +1,6 @@
 # Direct manual controls and read-only activity
 
-Available in **0.5.2**. The title bar and status bar show the installed version. If you still see an older version, install the latest setup executable from the [GitHub release page](https://github.com/byassin/agent-latch/releases/latest).
+The manual flow dates from 0.5.2. Version 0.7.0 adds Health, History and per-agent delays, and clarifies empty activity, display-request failures and per-agent release countdowns. The title bar and status bar show the installed version. If you still see an older version, install the latest setup executable from the [GitHub release page](https://github.com/byassin/agent-latch/releases/latest).
 
 ## Manual override
 
@@ -22,6 +22,10 @@ The current On/Off state/countdown is separate from the duration you are choosin
 Activity is a live status list, not a selection box. Each row shows its source, signal and status. Clicking does not select or highlight a row; there is no details pane. The list is skipped by Tab navigation so it does not suggest a row action. Use the mouse wheel or its native scrollbar when there are more sources than fit on screen. Monitoring refreshes preserve the scroll position.
 
 Some sources aggregate several tasks. The count is real detection metadata; it is not a list of individual task names. AgentLatch does not read chat prompts or responses, and does not invent missing task details. An Active status is not a task-completion estimate. A release-grace countdown describes protection timing only.
+
+## New in 0.7.0
+
+In **Agents**, select a release delay next to a tracking mode. The **Health** tab checks integration setup without sending a task. **History** is the only selectable event table: choose an entry for details of a recorded power transition. See the [five-tab guide](INTERFACE.md).
 
 ## Light and dark previews
 

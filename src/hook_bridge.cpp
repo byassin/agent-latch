@@ -1,4 +1,5 @@
 #include "hook_bridge.h"
+#include "json_metadata.h"
 #include "claude_lifecycle.h"
 
 #include "ipc.h"
@@ -105,120 +106,29 @@ bool IsActivityEvent(const std::wstring& event_name) {
 }
 
 bool ExtractJsonBoolean(std::string_view json, std::string_view field, bool* value) {
-    if (value == nullptr) {
-        return false;
-    }
-    std::size_t cursor = json.find(field);
-    while (cursor != std::string_view::npos &&
-           (cursor == 0 || cursor + field.size() >= json.size() || json[cursor - 1] != '"' ||
-            json[cursor + field.size()] != '"')) {
-        cursor = json.find(field, cursor + 1);
-    }
-    if (cursor == std::string_view::npos) {
-        return false;
-    }
-    cursor += field.size() + 1;
-    while (cursor < json.size() && std::isspace(static_cast<unsigned char>(json[cursor]))) {
-        ++cursor;
-    }
-    if (cursor >= json.size() || json[cursor++] != ':') {
-        return false;
-    }
-    while (cursor < json.size() && std::isspace(static_cast<unsigned char>(json[cursor]))) {
-        ++cursor;
-    }
-    if (json.substr(cursor, 4) == "true") {
-        *value = true;
-        return true;
-    }
-    if (json.substr(cursor, 5) == "false") {
-        *value = false;
-        return true;
-    }
-    return false;
+    const auto raw = metadata::Field(json, field);
+    if (value == nullptr || (raw != "true" && raw != "false")) { return false; }
+    *value = raw == "true";
+    return true;
 }
 
 bool CountJsonArrayElements(std::string_view json, std::string_view field, unsigned int* count) {
-    if (count == nullptr) {
-        return false;
-    }
-    std::size_t cursor = json.find(field);
-    while (cursor != std::string_view::npos &&
-           (cursor == 0 || cursor + field.size() >= json.size() || json[cursor - 1] != '"' ||
-            json[cursor + field.size()] != '"')) {
-        cursor = json.find(field, cursor + 1);
-    }
-    if (cursor == std::string_view::npos) {
-        return false;
-    }
-    cursor += field.size() + 1;
-    while (cursor < json.size() && std::isspace(static_cast<unsigned char>(json[cursor]))) {
-        ++cursor;
-    }
-    if (cursor >= json.size() || json[cursor++] != ':') {
-        return false;
-    }
-    while (cursor < json.size() && std::isspace(static_cast<unsigned char>(json[cursor]))) {
-        ++cursor;
-    }
-    if (cursor >= json.size() || json[cursor++] != '[') {
-        return false;
-    }
-
+    const auto raw = metadata::Field(json, field);
+    if (count == nullptr || raw.empty() || raw.front() != '[') { return false; }
     unsigned int elements = 0;
-    unsigned int depth = 0;
-    bool in_string = false;
-    bool escaped = false;
-    bool element_started = false;
-    for (; cursor < json.size(); ++cursor) {
-        const char character = json[cursor];
-        if (in_string) {
-            if (escaped) {
-                escaped = false;
-            } else if (character == '\\') {
-                escaped = true;
-            } else if (character == '"') {
-                in_string = false;
-            }
-            continue;
-        }
-        if (character == '"') {
-            in_string = true;
-            element_started = true;
-            continue;
-        }
-        if (character == '{' || character == '[') {
-            ++depth;
-            element_started = true;
-            continue;
-        }
-        if (character == '}' || character == ']') {
-            if (character == ']' && depth == 0) {
-                if (element_started) {
-                    ++elements;
-                }
-                *count = elements;
-                return true;
-            }
-            if (depth == 0) {
-                return false;
-            }
-            --depth;
-            continue;
-        }
-        if (character == ',' && depth == 0) {
-            if (!element_started) {
-                return false;
-            }
-            ++elements;
-            element_started = false;
-            continue;
-        }
-        if (!std::isspace(static_cast<unsigned char>(character))) {
-            element_started = true;
+    std::size_t cursor = 1;
+    metadata::SkipJsonSpace(raw, &cursor);
+    while (cursor < raw.size() && raw[cursor] != ']') {
+        if (!metadata::SkipJsonValue(raw, &cursor)) { return false; }
+        ++elements;
+        metadata::SkipJsonSpace(raw, &cursor);
+        if (cursor < raw.size() && raw[cursor] == ',') {
+            ++cursor;
+            metadata::SkipJsonSpace(raw, &cursor);
         }
     }
-    return false;
+    *count = elements;
+    return true;
 }
 
 void WriteHookResponse(Provider provider, const std::wstring& event_name) {
@@ -239,28 +149,9 @@ bool ExtractJsonString(std::string_view json, std::string_view field, std::wstri
     if (value == nullptr) {
         return false;
     }
-    std::size_t cursor = json.find(field);
-    while (cursor != std::string_view::npos &&
-           (cursor == 0 || cursor + field.size() >= json.size() || json[cursor - 1] != '"' ||
-            json[cursor + field.size()] != '"')) {
-        cursor = json.find(field, cursor + 1);
-    }
-    if (cursor == std::string_view::npos) {
-        return false;
-    }
-    cursor += field.size() + 1;
-    while (cursor < json.size() && std::isspace(static_cast<unsigned char>(json[cursor]))) {
-        ++cursor;
-    }
-    if (cursor >= json.size() || json[cursor++] != ':') {
-        return false;
-    }
-    while (cursor < json.size() && std::isspace(static_cast<unsigned char>(json[cursor]))) {
-        ++cursor;
-    }
-    if (cursor >= json.size() || json[cursor++] != '"') {
-        return false;
-    }
+    json = metadata::Field(json, field);
+    if (json.empty() || json.front() != '"') { return false; }
+    std::size_t cursor = 1;
 
     std::string utf8_chunk;
     std::wstring result;
@@ -386,8 +277,17 @@ HookTranslation TranslateHookEvent(
         return translation;
     }
 
+    const bool codex = provider == Provider::Codex;
+    if (codex && session_id.find(L':') != std::wstring::npos) { return translation; }
+    const bool codex_tool = codex && (event_name == L"pretooluse" || event_name == L"posttooluse");
     const bool subagent_event = event_name.find(L"subagent") != std::wstring::npos ||
-                                event_name == L"teammateidle";
+                                event_name == L"teammateidle" || (codex_tool && !agent_id.empty());
+    if (codex && subagent_event && agent_id.empty()) { return translation; }
+    if (codex && !subagent_event && event_name != L"sessionend") {
+        ExtractJsonString(json, "turn_id", &translation.turn_id);
+        translation.turn_id = SanitizeMessageField(translation.turn_id, 120);
+        translation.tool_event = codex_tool;
+    }
     const bool task_event = event_name == L"taskcreated" || event_name == L"taskcompleted";
     const std::wstring base_id = std::wstring(ProviderKey(provider)) + L":" + session_id;
     if (task_event && task_id.empty()) {
@@ -413,7 +313,7 @@ HookTranslation TranslateHookEvent(
         CountJsonArrayElements(json, "background_tasks", &background_task_count);
     const bool has_background_work = event_name == L"stop" && has_background_tasks &&
                                      background_task_count > 0;
-    if ((IsReleaseEvent(event_name) || IsSubagentStopEvent(event_name)) &&
+    if ((IsReleaseEvent(event_name) || IsSubagentStopEvent(event_name) || (codex && event_name == L"interrupt")) &&
         !(event_name == L"stop" && ((has_fully_idle && !fully_idle) || has_background_work))) {
         translation.action = HookAction::Remove;
         return translation;
@@ -442,7 +342,8 @@ int HandleHookInvocation(Provider provider, std::wstring_view event_override) {
         ClaudeEvent event;
         if (ParseClaudeEvent(std::string_view(input.data(), input.size()), &event, event_override)) {
             event.owner = FindClaudeHookOwner();
-            if (EnsureBackgroundInstance()) {
+            const bool cleanup = event.name == L"sessionend" || event.name == L"interrupt";
+            if (cleanup ? FindWindowW(kWindowClassName, nullptr) != nullptr : EnsureBackgroundInstance()) {
                 // One message applies the whole event/snapshot atomically. Never
                 // send separate remove/upsert messages with an unprotected gap.
                 SendIpcMessage(BuildClaudeEventMessage(event));
@@ -459,18 +360,23 @@ int HandleHookInvocation(Provider provider, std::wstring_view event_override) {
     const HookTranslation translation =
         TranslateHookEvent(provider, std::string_view(input.data(), input.size()), event_override);
     if (!event_name.empty()) {
-        if (!EnsureBackgroundInstance()) {
+        if (translation.action == HookAction::Remove ? FindWindowW(kWindowClassName, nullptr) == nullptr :
+            !EnsureBackgroundInstance()) {
             WriteHookResponse(provider, event_name);
             return 0;
         }
-        SendIpcMessage(std::wstring(L"SEEN\t") + ProviderKey(provider));
+        // Codex permits just three seconds for Interrupt / SessionEnd.
+        // Cleanup must not be delayed behind a separate health update.
+        if (translation.action != HookAction::Remove) {
+            SendIpcMessage(std::wstring(L"SEEN\t") + ProviderKey(provider));
+        }
     }
     if (translation.action == HookAction::None) {
         WriteHookResponse(provider, event_name);
         return 0;
     }
 
-    const std::wstring message = translation.action == HookAction::Remove
+    std::wstring message = translation.action == HookAction::Remove
                                      ? BuildRemoveMessage(translation.id)
                                      : BuildUpsertMessage(
                                            translation.id,
@@ -480,6 +386,14 @@ int HandleHookInvocation(Provider provider, std::wstring_view event_override) {
                                            translation.detail,
                                            translation.ttl_milliseconds,
                                            translation.instance_count);
+    if (provider == Provider::Codex && event_name == L"sessionend") {
+        message = L"CODEX_END\t" + translation.id;
+    } else if (!translation.turn_id.empty()) {
+        message += L"\t" + translation.turn_id;
+        if (translation.action == HookAction::Upsert) {
+            message += translation.tool_event ? L"\ttool" : L"\tstart";
+        }
+    }
     SendIpcMessage(message);
     WriteHookResponse(provider, event_name);
     return 0;

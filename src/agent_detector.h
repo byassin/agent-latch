@@ -13,6 +13,8 @@
 
 namespace agent_latch {
 
+struct Settings;
+
 struct DetectionResult {
     Provider provider{Provider::External};
     unsigned int running_instances{0};
@@ -54,7 +56,8 @@ public:
         Provider provider{Provider::External};
     };
 
-    std::vector<DetectionResult> Scan(ULONGLONG now, DWORD grace_seconds);
+    std::vector<DetectionResult> Scan(ULONGLONG now, const Settings& settings);
+    OpenAIActivitySnapshot ComposerSnapshot() const { return openai_probe_.Snapshot(); }
 
 private:
     friend bool RunAgentDetectorSelfTests();
@@ -67,8 +70,10 @@ private:
     unsigned int ScanCodexDesktopSessions(ULONGLONG now, ULONGLONG desktop_creation_time);
     unsigned int ScanCodexSessionDirectory(ULONGLONG now, ULONGLONG desktop_creation_time,
                                           const std::wstring& directory);
+    void ApplyProviderDelay(DetectionResult& result, ULONGLONG now, const Settings& settings);
 
     bool initialized_{false};
+    bool tracked_openai_tasks_{false};
     std::unordered_map<DWORD, ProcessMetric> previous_metrics_;
     std::unordered_map<int, ULONGLONG> last_activity_;
     std::unordered_map<std::wstring, CodexSessionMetric> codex_sessions_;

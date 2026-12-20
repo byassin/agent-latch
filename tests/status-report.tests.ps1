@@ -7,5 +7,9 @@ if($report.manual.active -ne $true -or $report.manual.until_windows_restarts -ne
 if($report.idle_sleep_request_confirmed -ne $true -or $report.power.system_request_set -ne $true){throw 'Power state missing'}
 $codex=@($report.providers | Where-Object key -eq codex)
 if($codex.Count -ne 1 -or $codex[0].instances -ne 3 -or $codex[0].grace_sources -ne 1){throw 'Provider counts wrong'}
+if($codex[0].composer_state -ne 'idle'){throw 'Composer state missing'}
+if($codex[0].release_delay_seconds -ne 60 -or $codex[0].hook_delay_seconds -ne 60 -or $codex[0].delay_overridden -ne $true){throw 'Override missing'}
+$claude=$report.providers | Where-Object key -eq claude
+if($claude.hook_delay_seconds -ne 5 -or $claude.delay_overridden -ne $false -or $claude.release_delay_seconds -ne $report.preferences.release_delay_seconds){throw 'Inherited delay missing'}
 if($raw -match 'SECRET|prompt|workspace|session_id|owner_pid'){throw 'Private fixture content in report'}
 'Status report JSON/schema/privacy tests passed.'

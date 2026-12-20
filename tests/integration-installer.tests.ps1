@@ -101,7 +101,7 @@ function Count-AgentLatchProviderEntry {
         foreach ($item in $Value) { $count += Count-AgentLatchProviderEntry $item $ProviderKey }
         return $count
     }
-    $pattern = '(?i)AgentLatch\.exe"?\s+--hook\s+' + [regex]::Escape($ProviderKey) + '(?:\s|$)'
+    $pattern = '(?i)(?:^|[\\/"])AgentLatch\.exe"?\s+--hook\s+' + [regex]::Escape($ProviderKey) + '\s*$'
     $commandProperty = $Value.PSObject.Properties['command']
     $argumentsProperty = $Value.PSObject.Properties['args']
     $entryCommand = if ($null -eq $commandProperty) { '' } else { [string]$commandProperty.Value }
@@ -136,6 +136,8 @@ try {
     $staleCodexCommand = '"C:\OldPreview\AgentLatch.exe" --hook codex'
     $staleClaudeCommand = '"C:\OldPreview\AgentLatch.exe" --hook claude'
     $staleBareClaudeCommand = 'C:\OldPreview\AgentLatch.exe --hook claude'
+    $otherClaudeCommand = 'C:\Tools\NotAgentLatch.exe --hook claude'
+    $customClaudeCommand = '"C:\Custom\AgentLatch.exe" --hook claude --event Stop'
     $staleCursorCommand = '"C:\OldPreview\AgentLatch.exe" --hook cursor'
     Write-Utf8Json $codexPath ([ordered]@{
         sentinel = 'codex'
@@ -154,7 +156,12 @@ try {
                 [ordered]@{ type = 'command'; command = $staleClaudeCommand; timeout = 5 },
                 [ordered]@{ type = 'command'; command = $staleBareClaudeCommand; timeout = 5 },
                 [ordered]@{ type = 'command'; command = 'C:\OldPreview\AgentLatch.exe'; args = @('--hook', 'claude'); timeout = 5 },
+                [ordered]@{ type = 'command'; command = $otherClaudeCommand; timeout = 5 },
+                [ordered]@{ type = 'command'; command = $customClaudeCommand; timeout = 5 },
                 [ordered]@{ type = 'command'; command = 'existing-claude-tool.exe'; timeout = 5 }
+            ) })
+            SessionEnd = @([ordered]@{ hooks = @(
+                [ordered]@{ type = 'command'; command = $staleClaudeCommand; timeout = 5 }
             ) })
         }
     })
@@ -188,14 +195,15 @@ try {
     }
     $first = @{}
     foreach ($entry in @(
-        @{ Name = 'codex'; Path = $codexPath; Provider = 'codex'; Events = 7 },
-        @{ Name = 'claude'; Path = $claudePath; Provider = 'claude'; Events = 14 },
+        @{ Name = 'codex'; Path = $codexPath; Provider = 'codex'; Events = 9 },
+        @{ Name = 'claude'; Path = $claudePath; Provider = 'claude'; Events = 15 },
         @{ Name = 'cursor'; Path = $cursorPath; Provider = 'cursor'; Events = 8 }
     )) {
         $config = [System.IO.File]::ReadAllText($entry.Path) | ConvertFrom-Json
         if ([string]$config.sentinel -ne $entry.Name) { throw "$($entry.Name) sentinel was not preserved." }
         $resolvedExecutable = [System.IO.Path]::GetFullPath($hookExecutablePath)
         $command = '"' + $resolvedExecutable + '" --hook ' + $entry.Provider
+        if ($entry.Provider -eq 'codex') { $command = 'cmd.exe /d /c call ' + $command }
         $count = if ($entry.Provider -eq 'claude') {
             Count-ExecCommand $config $resolvedExecutable @('--hook', 'claude')
         } else {
@@ -207,6 +215,41 @@ try {
         }
         $first[$entry.Name] = $count
     }
+    $codexConfig = [System.IO.File]::ReadAllText($codexPath) | ConvertFrom-Json
+    $codexCommand = $codexConfig.hooks.Interrupt[0].hooks[0].command
+    foreach ($shellName in @('cmd.exe','powershell.exe','pwsh.exe')) {
+        if (-not (Get-Command $shellName -ErrorAction SilentlyContinue)) { continue }
+        $info = [Diagnostics.ProcessStartInfo]::new()
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardInput = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $info.FileName = $shellName
+        $info.Arguments = if ($shellName -eq 'cmd.exe') { '/d /c ' + $codexCommand } else {
+            '-NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($codexCommand))
+        }
+        $check = [Diagnostics.Process]::Start($info)
+        $check.StandardInput.Write('{}')
+        $check.StandardInput.Close()
+        if (-not $check.WaitForExit(10000) -or $check.ExitCode -ne 0 -or $check.StandardOutput.ReadToEnd().Trim() -ne '{}') {
+            throw "Codex command failed in $shellName."
+        }
+        $check.Dispose()
+    }
+    foreach ($eventName in @('Interrupt', 'SessionEnd')) {
+        $event = @($codexConfig.hooks.$eventName)
+        if ($event.Count -ne 1 -or $event[0].hooks[0].timeout -ne 3) {
+            throw "Missing Codex $eventName or incorrect timeout."
+        }
+    }
+    $marker = Join-Path $testRoot '.integrations-installed'
+    $before = [IO.File]::ReadAllText($codexPath)
+    foreach ($invalid in @('', '{invalid', '{"ConfigRoot":"relative"}', '{}')) {
+        if ($invalid) { [IO.File]::WriteAllText($marker, $invalid) }
+        & $installer -AgentLatchPath $hookExecutablePath -ConfigRoot $testRoot -IntegrationStatusKeyOverride $statusKey -InstallMarkerPath $marker -Uninstall
+        if ([IO.File]::ReadAllText($codexPath) -ne $before) { throw 'Unverified uninstall modified hooks.' }
+    }
     $antigravityConfig = [System.IO.File]::ReadAllText($antigravityPath) | ConvertFrom-Json
     if ([string]$antigravityConfig.sentinel -ne 'antigravity') { throw 'Antigravity sentinel was not preserved.' }
     $antigravityCommand = '"' + [System.IO.Path]::GetFullPath($hookExecutablePath) + '" --hook antigravity'
@@ -216,7 +259,7 @@ try {
         throw 'The existing Antigravity hook was not preserved.'
     }
     $claudeConfig = [System.IO.File]::ReadAllText($claudePath) | ConvertFrom-Json
-    foreach ($eventName in @('PostToolBatch', 'PostToolUseFailure', 'SubagentStart', 'SubagentStop', 'TaskCreated', 'TaskCompleted', 'TeammateIdle', 'Notification', 'Stop')) {
+    foreach ($eventName in @('PostToolBatch', 'PostToolUseFailure', 'SubagentStart', 'SubagentStop', 'TaskCreated', 'TaskCompleted', 'TeammateIdle', 'Notification', 'Stop', 'Interrupt')) {
         $event = $claudeConfig.hooks.PSObject.Properties[$eventName]
         if ($null -eq $event -or
             (Count-ExecCommand $event.Value ([System.IO.Path]::GetFullPath($hookExecutablePath)) @('--hook', 'claude')) -ne 1) {
@@ -225,6 +268,13 @@ try {
     }
     if ((Count-Command $claudeConfig 'existing-claude-tool.exe') -ne 1) {
         throw 'The existing Claude hook was not preserved.'
+    }
+    if (@($claudeConfig.hooks.SessionEnd).Count -ne 1) {
+        throw 'Replacing an old shell-only hook left an empty matcher group.'
+    }
+    if ((Count-Command $claudeConfig $otherClaudeCommand) -ne 1 -or
+        (Count-Command $claudeConfig $customClaudeCommand) -ne 1) {
+        throw 'An unrelated or custom shell command was removed during the upgrade.'
     }
 
     $execStart = [System.Diagnostics.ProcessStartInfo]::new()
@@ -259,6 +309,7 @@ try {
         $config = [System.IO.File]::ReadAllText($entry.Path) | ConvertFrom-Json
         $resolvedExecutable = [System.IO.Path]::GetFullPath($hookExecutablePath)
         $command = '"' + $resolvedExecutable + '" --hook ' + $entry.Provider
+        if ($entry.Provider -eq 'codex') { $command = 'cmd.exe /d /c call ' + $command }
         $count = if ($entry.Provider -eq 'claude') {
             Count-ExecCommand $config $resolvedExecutable @('--hook', 'claude')
         } else {
@@ -298,6 +349,11 @@ try {
     }
     $cursorConfig = [System.IO.File]::ReadAllText($cursorPath) | ConvertFrom-Json
     if ((Count-Command $cursorConfig 'existing-tool.exe --stop') -ne 1) { throw 'The existing Cursor hook was not preserved.' }
+    $claudeConfig = [System.IO.File]::ReadAllText($claudePath) | ConvertFrom-Json
+    if ((Count-Command $claudeConfig $otherClaudeCommand) -ne 1 -or
+        (Count-Command $claudeConfig $customClaudeCommand) -ne 1) {
+        throw 'Uninstall removed an unrelated or custom shell command.'
+    }
     $codexConfig = [System.IO.File]::ReadAllText($codexPath) | ConvertFrom-Json
     if ((Count-Command $codexConfig 'existing-codex-tool.exe') -ne 1) { throw 'The existing Codex hook was not preserved.' }
 

@@ -73,7 +73,7 @@ void DashboardControls::PaintDarkControl(HWND window, HDC dc) const {
             LineTo(dc, bounds.right - Scale(2), bounds.bottom - Scale(offset));
         }
         SelectObject(dc, old); DeleteObject(pen);
-    } else if (window == ListView_GetHeader(reasons_)) {
+    } else if (window == ListView_GetHeader(reasons_) || window == ListView_GetHeader(history_)) {
         Fill(dc, bounds, palette_.surface);
         for (int index = 0; index < Header_GetItemCount(window); ++index) {
             RECT rect{}; Header_GetItemRect(window, index, &rect);
@@ -81,7 +81,7 @@ void DashboardControls::PaintDarkControl(HWND window, HDC dc) const {
             wchar_t label[128]{}; HDITEMW item{}; item.mask = HDI_TEXT; item.pszText = label; item.cchTextMax = 128;
             Header_GetItem(window, index, &item); DrawLabel(dc, rect, label, palette_.text);
         }
-    } else if ((id >= 300 && id <= 304) || id == 450 || id == 75 || id == 460) {
+    } else if ((id >= 300 && id <= 304) || (id >= 330 && id <= 334) || id == 450 || id == 75 || id == 460) {
         Fill(dc, bounds, palette_.surface);
         Border(dc, bounds, GetFocus() == window ? palette_.accent : palette_.border);
         COMBOBOXINFO info{}; info.cbSize = sizeof(info); GetComboBoxInfo(window, &info);
@@ -160,7 +160,7 @@ LRESULT CALLBACK DashboardControls::ThemeProcedure(HWND window, UINT message, WP
         TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, window, 0}; TrackMouseEvent(&tracking);
     } else if (message == WM_MOUSELEAVE || message == WM_NCDESTROY) { RemovePropW(window, L"AgentLatch.Hot"); }
     if (controls->palette_.dark) {
-        if (window == controls->reasons_) {
+        if (window == controls->reasons_ || window == controls->history_) {
             const LRESULT result = DefSubclassProc(window, message, wparam, lparam);
             if (message == WM_NCPAINT) {
                 HDC dc = GetWindowDC(window); controls->PaintDarkScrollbars(window, dc); ReleaseDC(window, dc);

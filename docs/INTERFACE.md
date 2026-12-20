@@ -1,8 +1,8 @@
 # Interface guide
 
-This guide describes **AgentLatch 0.6.1**. One-step manual Start, explicit On status and the read-only live activity list remain unchanged from 0.5.2. Version 0.6.1 changes startup/settings reliability, not the control layout. See the [manual/activity walkthrough](UI-UPDATE.md) and [review notes](REVIEW.md).
+This guide describes **AgentLatch 0.7.0**. See the [manual/activity walkthrough](UI-UPDATE.md) and [review notes](REVIEW.md).
 
-AgentLatch 0.5 uses Windows common controls: standard tabs, buttons, dropdowns, checkboxes, an activity table and a status bar. It remains a small Win32 tray utility, without a web runtime or an added UI framework. The images below render actual release controls off-screen with illustrative test activity.
+AgentLatch uses Windows common controls: standard tabs, buttons, dropdowns, checkboxes, an activity table and a status bar. It remains a small Win32 tray utility, without a web runtime or an added UI framework. The images below render 0.7.0 controls off-screen with illustrative test activity.
 
 Windows owns the title bar, app icon, minimize/maximize/close buttons, system menu, resize border and window snapping. There is no custom caption button row and no duplicate in-content app-name header or More button. The version remains in the native caption and status bar. The tray right-click menu is the single command hub; closing hides the window without stopping monitoring. Light mode uses Windows visual styles. Dark mode retains native HWND input/accessibility and paints dark surfaces using public Win32 APIs; no private dark-mode ordinals are loaded. Windows high contrast takes priority over app appearance.
 
@@ -10,7 +10,9 @@ Windows owns the title bar, app icon, minimize/maximize/close buttons, system me
 
 The protection summary stays visible on every tab, without a redundant status badge. **Ready when your agents are** means normal Windows idle-sleep policy applies; **Sleep protection is on** means Windows accepted AgentLatch's system power request; **Sleep protection needs attention** means a failed request is being retried. READY/PROTECTED/ERROR remain the tray/diagnostic terms. Accepted protection is not a guarantee against explicit Sleep, a forced restart, critical system policy, or power loss.
 
-In the bottom **Manual override** group, choose **Until Windows restarts**, an hour preset, or **Custom hours** with a whole number from 1–168. Click **Start once**: status becomes **On · Until Windows restarts** or **On · time remaining**, with inline confirmation and no second step. **Update duration** stays disabled until you choose a different valid duration; reverting the choice disables it again. Clicking Update duration replaces the session starting now, confirms the change inline, and disables the action again. Merely editing a duration never changes the deadline; monitoring refreshes preserve your draft. Invalid custom input immediately shows the allowed range and disables Start/Update duration, not Stop. **Stop** returns to Off/Start and leaves agent tracking and other reasons alone. Both timed and unlimited manual overrides reset after restarting Windows; enable them again when needed. App-only restarts/updates preserve the same-session choice and original timer end. Signing out can also clear it when Windows unloads the user registry hive; ordinary sleep/hibernate does not. Legacy permanent manual settings are not restored on upgrade.
+When every remaining reason is a countdown, the heading shows **Releasing in…** with minutes and seconds until the last deadline. Each agent shows its own delay. New activity cancels the prediction. Display errors are reported separately from PC protection. When all providers are Off, the idle heading says **Agent tracking is off**. The empty Activity area shows a short hint instead of an empty table.
+
+In the bottom **Manual override** group, choose **Until Windows restarts**, an hour preset, or **Custom hours** with a whole number from 1–168. Click **Start** once: status becomes **On · Until Windows restarts** or **On · time remaining**, with inline confirmation and no second step. **Update duration** stays disabled until you choose a different valid duration; reverting the choice disables it again. Clicking Update duration replaces the session starting now, confirms the change inline, and disables the action again. Merely editing a duration never changes the deadline; monitoring refreshes preserve your draft. Invalid custom input immediately shows the allowed range and disables Start/Update duration, not Stop. **Stop** returns to Off/Start and leaves agent tracking and other reasons alone. Both timed and unlimited manual overrides reset after restarting Windows; enable them again when needed. App-only restarts/updates preserve the same-session choice and original timer end. Signing out can also clear it when Windows unloads the user registry hive; ordinary sleep/hibernate does not. Legacy permanent manual settings are not restored on upgrade.
 
 Cancel, Escape, or the custom-hours dialog's close button leaves the existing session unchanged.
 
@@ -34,7 +36,21 @@ Each provider has an explicit dropdown:
 
 These map to `Tasks`, `Open`, and `Off` internally. A protected provider disappearing may retain its fixed ten-minute restart grace. A returning app follows the chosen mode again. Selecting a page is navigation only—it never changes tracking policy. Provider names are exposed as accessible names for their native dropdowns.
 
+**Release delay** applies after activity stops. Default uses the global detector delay (initially 3 minutes) and 5 seconds for a final hook. A per-agent selection of 30 seconds or 1, 3, 5, 10 or 30 minutes overrides both. Saved non-preset values appear as seconds. Changing a delay does not restart the countdown. Manual timers, explicit leases and the 10-minute restart guard remain separate.
+
 ![Agents](../assets/agents.png)
+
+## Health
+
+Opening Health or pressing **Run check** checks the local configuration without executing hooks or acquiring a latch. Each provider shows configuration, guidance and recent local clock times since this monitor started. Hook means a lifecycle message arrived. Task, Process and Open are detection observations, not provider approval. Off hides the signal time. Configured cannot prove trust or future delivery; restart the agent session after repair. A missing hook file for an unused app needs no action.
+
+![Health](../assets/health.png)
+
+## History
+
+Opening History or pressing **Refresh** loads a local snapshot of the last 24 hours. Select an event with the mouse or arrow keys to see its full detail below the table. The newest entries come first. The prior recorded request is context, not a diagnosis of the cause. Windows may omit a reason, and unavailable, limited or rotated records leave gaps. The table is separate from the read-only activity list.
+
+![History](../assets/history.png)
 
 ## Settings
 
@@ -47,9 +63,9 @@ Each preference uses a standard Windows checkbox with a clear label and explanat
 
 ![Settings](../assets/settings.png)
 
-## New review controls
+## Reports and troubleshooting
 
-On **Agents**, **Release delay** chooses 30 seconds, 1/3/5/10/30 minutes after activity-detected work stops. The default remains 3 minutes; an existing custom saved value remains visible instead of silently becoming a preset. This changes detector activity grace only: Claude hook-settling, manual timers and the fixed restart-recovery grace do not use this selector. Choosing a shorter delay trades less idle hold time for less coverage of quiet activity gaps.
+If work ended but protection continues, check Overview for a manual override, another source, a release countdown or the separate restart window.
 
 Idle Claude Tasks mode displays first-hook guidance if the integration is expected but no hook has ever been received. A historical received-hook marker does not prove that every current session/background worker is being observed.
 
@@ -65,9 +81,9 @@ The preferred client is 680 × 520 logical pixels, with a 600 × 460 minimum. Re
 
 The documentation images are off-screen native-control renders with illustrative test activity. They use the same renderer and child windows as the visible UI; their sources are examples, not evidence of completed provider tasks. The `--export-ui-screenshots` command can separately export current live state without changing the visible page or settings.
 
-Export creates only a hidden `WS_EX_NOACTIVATE` capture window and never changes the visible page, input focus, mouse, keyboard, or system power plan. Output stays local until a user explicitly publishes it. Review any custom external-lease labels before sharing.
+Export creates only a hidden `WS_EX_NOACTIVATE` capture window and never changes the visible page, input focus, mouse, keyboard, or system power plan. Output stays local until a user explicitly publishes it. Review any custom external-lease labels, signal times and cached history before sharing.
 
-Automated tests cover page visibility, mode mapping, native control/window styles, every activity row, rejected row selection, scroll preservation, checkbox state, no More/duplicate header, three client sizes and no horizontal scrolling. Both themes exercise layout/font scales at 96/120/144/168/192 DPI, creating 180 timed, indefinite, idle, error, long-list and mixed-source fixtures. Tests do not move visible windows between monitors or qualify real DWM rendering on every monitor. System-owned menus and message boxes retain Windows' own appearance.
+Automated tests cover page visibility, mode mapping, native control/window styles, every activity row, rejected row selection, scroll preservation, checkbox state, no More/duplicate header, three client sizes and no horizontal scrolling. Both themes exercise layout/font scales at 96/120/144/168/192 DPI, creating 300 timed, indefinite, idle, error, long-list and mixed-source fixtures. Tests do not move visible windows between monitors or qualify real DWM rendering on every monitor. System-owned menus and message boxes retain Windows' own appearance.
 
 Light controls use Windows drawing; dark controls keep native behavior while painting a consistent dark palette, including table headers and scrollbar surfaces. Labels match the pane background and dropdowns retain explicit accessible names. Hidden tests cover selected themes/modes, persistence, text contrast, full corner painting, native frame styles and dark custom-hours validation. The exporter paints panes back-to-front and can restore omitted hidden dropdown text from its actual value.
 

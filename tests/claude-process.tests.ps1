@@ -76,6 +76,18 @@ try {
     Send-Hook @{hook_event_name='UserPromptSubmit';session_id='ci-idle'}
     Send-Hook @{hook_event_name='Notification';session_id='ci-idle';notification_type='idle_prompt'}
     Assert-Idle
+    Send-Hook @{hook_event_name='UserPromptSubmit';session_id='ci-interrupt';prompt_id='first'}
+    Send-Hook @{hook_event_name='UserPromptSubmit';session_id='ci-interrupt';prompt_id='next'}
+    Send-Hook @{hook_event_name='Interrupt';session_id='ci-interrupt';prompt_id='first'}
+    $reportPath = Join-Path $env:RUNNER_TEMP ('interrupt-' + [guid]::NewGuid().ToString('N') + '.json')
+    Invoke-Control ('--export-status "' + $reportPath + '"')
+    $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+    $claude = $report.providers | Where-Object key -eq 'claude'
+    if ($claude.instances -ne 1 -or $claude.grace_sources -ne 0 -or -not $report.idle_sleep_request_confirmed) {
+        throw 'A delayed interrupt released the wrong Claude turn.'
+    }
+    Send-Hook @{hook_event_name='Interrupt';session_id='ci-interrupt';prompt_id='next'}
+    Assert-Idle
     Write-Host 'Background-app Claude hook tests passed: stdin/stdout, IPC, workers, snapshots, session cleanup, idle, planning, late events and final power release.'
 } finally {
     if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 25 | Write-Host }

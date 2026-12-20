@@ -26,6 +26,7 @@ public:
     PowerRequest& operator=(const PowerRequest&) = delete;
 
     bool Apply(bool system_required, bool display_required);
+    void ResetAfterResume();
     bool IsSystemRequired() const;
     bool IsDisplayRequired() const;
     DWORD LastError() const;

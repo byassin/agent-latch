@@ -9,6 +9,14 @@
 namespace agent_latch {
 namespace {
 const char* Boolean(bool value) { return value ? "true" : "false"; }
+const char* ComposerStatus(const StatusReportState& report) {
+    if (report.dashboard.settings.codex_mode != DetectionMode::Tasks) { return "disabled"; }
+    const auto& c = report.composer;
+    const auto now = report.dashboard.now;
+    if (!c.observed_at || c.observed_at > now || now - c.observed_at > kOpenAIActivityMaximumAgeMilliseconds ||
+        c.surface == OpenAISurface::Unknown || c.state == OpenAIResponseState::Unknown) { return "unavailable"; }
+    return c.state == OpenAIResponseState::Responding ? "responding" : "idle";
+}
 const char* Mode(DetectionMode mode) {
     return mode == DetectionMode::Tasks ? "tasks" : mode == DetectionMode::Open ? "open" : "off";
 }
@@ -62,8 +70,16 @@ std::string BuildStatusReport(const StatusReportState& report) {
         }
         out << "    {\"key\": " << JsonString(ProviderKey(provider)) << ", \"mode\": ";
         if (provider == Provider::Manual || provider == Provider::External) { out << "null"; }
-        else { out << '"' << Mode(state.settings.ProviderMode(provider)) << '"'; }
+        else {
+            out << '"' << Mode(state.settings.ProviderMode(provider)) << '"'
+                << ", \"release_delay_seconds\": " << state.settings.EffectiveDelay(provider)
+                << ", \"hook_delay_seconds\": " << state.settings.HookDelay(provider)
+                << ", \"delay_overridden\": " << Boolean(state.settings.ProviderDelayOverride(provider) != 0);
+        }
         out << ", \"sources\": " << sources << ", \"instances\": " << instances << ", \"grace_sources\": " << grace;
+        if (provider == Provider::Codex) {
+            out << ", \"composer_state\": \"" << ComposerStatus(report) << '"';
+        }
         if (provider == Provider::Codex || provider == Provider::ClaudeCode) {
             const bool codex = provider == Provider::Codex;
             out << ", \"hook_expected\": " << Boolean(codex ? state.settings.codex_integration_expected : state.settings.claude_integration_expected)

@@ -128,7 +128,8 @@ bool ExportDashboardScreenshots(const DashboardState& state, const std::wstring&
     if (dc == nullptr || bitmap == nullptr) { success = false; }
     if (success) {
         HGDIOBJ previous = SelectObject(dc, bitmap);
-        for (DashboardPage page : {DashboardPage::Overview, DashboardPage::Agents, DashboardPage::Settings}) {
+        for (DashboardPage page : {DashboardPage::Overview, DashboardPage::Agents, DashboardPage::Health,
+                                   DashboardPage::History, DashboardPage::Settings}) {
             context.state.page = page;
             context.controls.SelectPage(page);
             context.renderer.Paint(dc, RECT{0, 0, size.cx, size.cy}, context.state);
@@ -156,7 +157,9 @@ bool ExportDashboardScreenshots(const DashboardState& state, const std::wstring&
             }
             GdiFlush();
             const wchar_t* name = page == DashboardPage::Overview ? L"dashboard.png" :
-                                 page == DashboardPage::Agents ? L"agents.png" : L"settings.png";
+                                 page == DashboardPage::Agents ? L"agents.png" :
+                                 page == DashboardPage::Health ? L"health.png" :
+                                 page == DashboardPage::History ? L"history.png" : L"settings.png";
             success = SavePng(bitmap, JoinPath(directory, name)) && success;
         }
         SelectObject(dc, previous);

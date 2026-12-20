@@ -36,6 +36,19 @@ PowerRequest::~PowerRequest() {
     }
 }
 
+void PowerRequest::ResetAfterResume() {
+    // Windows can terminate requests on entering sleep. Reusing our old
+    // booleans would skip the necessary Set; blindly setting again could
+    // increment a surviving request. Start with a fresh, unheld handle.
+    if (handle_ != INVALID_HANDLE_VALUE) {
+        Apply(false, false);
+        api_.close_handle(handle_);
+        handle_ = INVALID_HANDLE_VALUE;
+    }
+    system_required_ = display_required_ = false;
+    CreateHandle();
+}
+
 bool PowerRequest::Apply(bool system_required, bool display_required) {
     if (handle_ == INVALID_HANDLE_VALUE) {
         // Hook traffic can reconcile much faster than the normal two-second

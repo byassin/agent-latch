@@ -2,7 +2,18 @@
 
 All notable changes to AgentLatch will be documented here.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-20
+
+- **History:** correlate the last 24 hours of local protection transitions with Windows sleep, standby, resume and restart events. Select a row for details and see when evidence is incomplete.
+- **Health:** check the installed configuration and compare it with signals received since startup, without starting tasks or executing hook commands.
+- **Agents:** choose release delays per provider or keep the current defaults. Status reports include effective detector and hook delays without signal times or history.
+
+- Recognize the current packaged ChatGPT primary composer, including documents without a product label. Export only its coarse state. Skip composer/history inspection outside Tasks mode.
+- Handle Claude Code interruptions and quota continuations. Scope late completion to the matching prompt, preserve independent workers and avoid extending unverified work on unrelated events. Avoid repeated history scans during Claude tool bursts.
+- Handle Codex Interrupt and SessionEnd, protect newer turns, clear orphaned hooks on session end and use Windows shell-compatible commands. Read direct JSON metadata, not nested tool fields.
+- Recreate native power requests after resume. Restore manual protection before scanning, retry undelivered tray alerts, save tracking modes individually, and preserve explicit leases on mode changes.
+- Show seconds and conditional release timing, distinguish display errors and disabled tracking, and simplify empty activity and manual guidance.
+- Reject mixed CLI modifiers and zero TTLs. Preserve unrelated files and startup entries during portable operations; skip automatic integration removal if its marker is missing or invalid.
 
 ## [0.6.1] - 2026-11-06
 

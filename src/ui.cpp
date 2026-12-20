@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <uxtheme.h>
 #include <initguid.h>
 #include <oleacc.h>
@@ -24,6 +25,10 @@ constexpr int kReasonsTitle = 90, kReasonsCount = 91, kReasons = 92;
 constexpr int kEmptyTitle = 95, kEmptyHint = 96;
 constexpr int kAgentsTitle = 100, kAgentsHint = 101;
 constexpr int kModeFirst = 300, kProviderName = 310, kProviderDetail = 320;
+constexpr int kProviderDelay = 330, kModeCaption = 340, kDelayCaption = 341;
+constexpr int kHealthTitle = 500, kHealthHint = 501, kCheckHealth = 502;
+constexpr int kHealthName = 510, kHealthStatus = 520, kHealthSignal = 530, kHealthDetail = 540;
+constexpr int kHistoryTitle = 600, kHistoryHint = 601, kRefreshHistory = 602, kHistory = 603, kHistoryDetail = 604;
 constexpr int kScreen = 400, kStartup = 401, kNotifications = 402;
 constexpr int kSettingHint = 410, kDiagnostics = 420, kRepair = 421, kStatusReport = 422, kSettingsTitle = 430;
 constexpr int kAppearance = 450, kAppearanceLabel = 451;
@@ -45,8 +50,32 @@ HFONT Font(UINT dpi, int points, int weight) {
 
 COLORREF StatusColor(const DashboardState& state) {
     const auto palette = ResolveDashboardPalette(state.settings.appearance, WindowsHighContrast());
-    return !state.system_request_accepted || (!state.active && !state.display_request_accepted) ?
+    return !state.system_request_accepted || !state.display_request_accepted ?
         palette.warning : state.active ? palette.accent : palette.text;
+}
+
+std::wstring ReleaseCountdown(ULONGLONG deadline, ULONGLONG now) {
+    if (deadline <= now) { return L"Releasing now"; }
+    // Round up: a positive fraction of a second is still protected.
+    const ULONGLONG seconds = (deadline - now - 1) / 1000 + 1;
+    std::wstring result = L"Releasing in ";
+    if (seconds >= 60) {
+        result += std::to_wstring(seconds / 60) + L"m ";
+        if (seconds % 60 < 10) { result += L"0"; }
+    }
+    return result + std::to_wstring(seconds % 60) + L"s";
+}
+
+// A release time is meaningful only when every applicable source is in grace.
+// An external request labeled with a provider is not evidence that app is busy.
+const Latch* FinalGrace(const std::vector<Latch>& latches, std::optional<Provider> provider = std::nullopt) {
+    const Latch* last = nullptr;
+    for (const auto& latch : latches) {
+        if (provider && (latch.provider != *provider || latch.kind == LatchKind::External)) { continue; }
+        if (!latch.in_grace_period || !latch.expires_at) { return nullptr; }
+        if (!last || latch.expires_at > last->expires_at) { last = &latch; }
+    }
+    return last;
 }
 
 int ModeIndex(DetectionMode mode) {
@@ -60,25 +89,25 @@ std::wstring ProviderDetail(Provider provider, const DashboardState& state) {
     const auto mode = state.settings.ProviderMode(provider);
     if (mode == DetectionMode::Off) { return L"Not monitored"; }
     const std::wstring status = ProviderTrackingStatus(provider, mode, state.latches);
-    if (status == L"OPEN") { return L"App open · keeping awake"; }
+    if (status == L"OPEN") { return L"App open"; }
     if (status == L"RUNNING") { return L"Activity detected"; }
     if (status == L"GRACE") {
-        for (const auto& latch : state.latches) {
-            if (latch.provider == provider && latch.kind == LatchKind::RestartGrace) {
-                return L"Waiting for app restart";
-            }
+        if (const auto* final = FinalGrace(state.latches, provider)) {
+            const auto reason = final->kind == LatchKind::RestartGrace ? L"Waiting for restart" : L"Activity ended";
+            return std::wstring(reason) + L" · " + ReleaseCountdown(final->expires_at, state.now);
         }
         return L"Finishing protection";
     }
     if (mode == DetectionMode::Tasks && provider == Provider::ClaudeCode &&
         state.settings.claude_integration_expected && !state.settings.claude_hook_seen) {
-        return L"Awaiting first hook · restart agent session";
+        return L"Awaiting first hook · see Health";
     }
     return mode == DetectionMode::Open ? L"Waiting for app to open" : L"Watching for active tasks";
 }
 
 const wchar_t* Signal(const Latch& latch) {
     if (latch.kind == LatchKind::RestartGrace) { return L"Restart grace"; }
+    if (latch.id.starts_with(L"hook-settle:")) { return L"Hook settling"; }
     if (latch.in_grace_period) { return L"Release grace"; }
     if (latch.kind == LatchKind::External) { return L"External request"; }
     if (latch.label.ends_with(L" open")) { return L"App presence"; }
@@ -121,7 +150,7 @@ COLORREF ProviderColor(Provider provider) {
 
 std::wstring LatchSecondaryText(const Latch& latch, ULONGLONG now) {
     if (latch.in_grace_period) {
-        return L"Releasing in " + FormatDuration(latch.expires_at > now ? latch.expires_at - now : 0);
+        return ReleaseCountdown(latch.expires_at, now);
     }
     if (latch.kind == LatchKind::Manual) { return L"Until Windows restarts"; }
     if (latch.kind == LatchKind::Hook) {
@@ -140,7 +169,7 @@ std::wstring LatchSecondaryText(const Latch& latch, ULONGLONG now) {
 const wchar_t* ProviderTrackingStatus(Provider provider, DetectionMode mode, const std::vector<Latch>& latches) {
     bool grace = false;
     for (const auto& latch : latches) {
-        if (latch.provider != provider) { continue; }
+        if (latch.provider != provider || latch.kind == LatchKind::External) { continue; }
         if (!latch.in_grace_period) { return mode == DetectionMode::Open ? L"OPEN" : L"RUNNING"; }
         grace = true;
     }
@@ -172,6 +201,7 @@ DashboardControls::~DashboardControls() {
         if (IsWindow(control.window)) { RemoveWindowSubclass(control.window, ThemeProcedure, 2); }
     }
     if (IsWindow(reasons_)) { RemoveWindowSubclass(ListView_GetHeader(reasons_), ThemeProcedure, 2); }
+    if (IsWindow(history_)) { RemoveWindowSubclass(ListView_GetHeader(history_), ThemeProcedure, 2); }
     for (HFONT font : {body_font_, heading_font_, small_font_, title_font_}) {
         if (font != nullptr) { DeleteObject(font); }
     }
@@ -211,7 +241,7 @@ bool DashboardControls::Initialize(HWND parent, UINT dpi) {
     Text(L"", kStatusTitle, -1); Text(L"", kStatusDetail, -1);
     tabs_ = Add(WC_TABCONTROLW, L"AgentLatch pages", WS_TABSTOP | WS_CLIPSIBLINGS, kTabs, -1);
     if (tabs_ == nullptr) { return false; }
-    for (const auto* label : {L"Overview", L"Agents", L"Settings"}) {
+    for (const auto* label : {L"Overview", L"Agents", L"Health", L"History", L"Settings"}) {
         TCITEMW item{}; item.mask = TCIF_TEXT; item.pszText = const_cast<wchar_t*>(label);
         TabCtrl_InsertItem(tabs_, TabCtrl_GetItemCount(tabs_), &item);
     }
@@ -231,8 +261,8 @@ bool DashboardControls::Initialize(HWND parent, UINT dpi) {
         column.pszText = const_cast<wchar_t*>(label);
         ListView_InsertColumn(reasons_, Header_GetItemCount(ListView_GetHeader(reasons_)), &column);
     }
-    Text(L"No active agents", kEmptyTitle, overview);
-    Text(L"New work appears here automatically.", kEmptyHint, overview);
+    Add(L"STATIC", L"No active agents", SS_CENTER | SS_NOPREFIX, kEmptyTitle, overview);
+    Add(L"STATIC", L"New work appears here automatically.", SS_CENTER | SS_NOPREFIX, kEmptyHint, overview);
     // This frame and its fields are siblings. Clip the frame's real paint DC
     // against fields above it so a late group repaint cannot erase them.
     Add(L"BUTTON", L"Manual override", BS_GROUPBOX | WS_CLIPSIBLINGS, kManualGroup, overview);
@@ -256,7 +286,9 @@ bool DashboardControls::Initialize(HWND parent, UINT dpi) {
     Add(L"BUTTON", L"Stop", WS_TABSTOP | BS_PUSHBUTTON, kManualStop, overview);
     const int agents = static_cast<int>(DashboardPage::Agents);
     Text(L"Agent tracking", kAgentsTitle, agents);
-    Text(L"Choose when each app can keep your PC awake.", kAgentsHint, agents);
+    Text(L"Default: use the delay here for detected activity", kAgentsHint, agents);
+    Text(L"Tracking", kModeCaption, agents);
+    Text(L"Release delay", kDelayCaption, agents);
     for (std::size_t index = 0; index < kProviders.size(); ++index) {
         const int offset = static_cast<int>(index);
         Text(kProviderLabels[index], kProviderName + offset, agents);
@@ -267,9 +299,17 @@ bool DashboardControls::Initialize(HWND parent, UINT dpi) {
         for (const auto* label : kModeLabels) { SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label)); }
         SendMessageW(combo, CB_SETMINVISIBLE, 3, 0);
         AccessibleName(combo, std::wstring(kProviderLabels[index]) + L" tracking mode");
+        HWND delay = Add(WC_COMBOBOXW, L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
+                         kProviderDelay + offset, agents);
+        if (!delay) { return false; }
+        for (const auto* label : {L"Default", L"30 sec", L"1 min", L"3 min", L"5 min", L"10 min", L"30 min"}) {
+            SendMessageW(delay, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+        }
+        SendMessageW(delay, CB_SETMINVISIBLE, 7, 0);
+        AccessibleName(delay, std::wstring(kProviderLabels[index]) + L" release delay");
     }
-    Text(L"Release delay", kReleaseLabel, agents);
-    Text(L"Activity only; hooks/manual timers unchanged.", kReleaseHint, agents);
+    Text(L"Default release delay", kReleaseLabel, agents);
+    Text(L"and 5 seconds for hooks. Overrides apply to both.", kReleaseHint, agents);
     HWND release = Add(WC_COMBOBOXW, L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
         kReleaseDelay, agents);
     if (release == nullptr) { return false; }
@@ -279,6 +319,31 @@ bool DashboardControls::Initialize(HWND parent, UINT dpi) {
     }
     SendMessageW(release, CB_SETMINVISIBLE, 7, 0);
     AccessibleName(release, L"Release delay after detected task activity");
+    const int health = static_cast<int>(DashboardPage::Health);
+    Text(L"Integration health", kHealthTitle, health);
+    Text(L"", kHealthHint, health);
+    Add(L"BUTTON", L"Run check", WS_TABSTOP | BS_PUSHBUTTON, kCheckHealth, health);
+    for (int i = 0; i < 5; ++i) {
+        Text(kProviderLabels[static_cast<std::size_t>(i)], kHealthName + i, health);
+        Text(L"", kHealthStatus + i, health);
+        Text(L"", kHealthSignal + i, health);
+        Text(L"", kHealthDetail + i, health);
+    }
+    const int history = static_cast<int>(DashboardPage::History);
+    Text(L"Sleep history", kHistoryTitle, history);
+    Text(L"", kHistoryHint, history);
+    Add(L"BUTTON", L"Refresh", WS_TABSTOP | BS_PUSHBUTTON, kRefreshHistory, history);
+    history_ = Add(WC_LISTVIEWW, L"Sleep and protection events", WS_TABSTOP | LVS_REPORT |
+        LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, kHistory, history);
+    if (!history_) { return false; }
+    AccessibleName(history_, L"Sleep and protection events, newest first");
+    ListView_SetExtendedListViewStyle(history_, LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP | LVS_EX_FULLROWSELECT);
+    for (const auto* label : {L"Local time", L"Event", L"Details"}) {
+        LVCOLUMNW column{}; column.mask = LVCF_TEXT | LVCF_WIDTH; column.cx = Scale(120);
+        column.pszText = const_cast<wchar_t*>(label);
+        ListView_InsertColumn(history_, Header_GetItemCount(ListView_GetHeader(history_)), &column);
+    }
+    Text(L"", kHistoryDetail, history);
     const int settings = static_cast<int>(DashboardPage::Settings);
     Text(L"Preferences", kSettingsTitle, settings);
     Text(L"Appearance", kAppearanceLabel, settings);
@@ -304,12 +369,13 @@ bool DashboardControls::Initialize(HWND parent, UINT dpi) {
     Add(L"BUTTON", L"Save status report…", WS_TABSTOP | BS_PUSHBUTTON, kStatusReport, settings);
     for (const auto& control : controls_) {
         wchar_t name[64]{}; GetClassNameW(control.window, name, 64);
-        if (control.window == tabs_ || control.window == reasons_ || control.window == footer_ ||
+        if (control.window == tabs_ || control.window == reasons_ || control.window == history_ || control.window == footer_ ||
             _wcsicmp(name, L"BUTTON") == 0 || _wcsicmp(name, WC_COMBOBOXW) == 0) {
             SetWindowSubclass(control.window, ThemeProcedure, 2, reinterpret_cast<DWORD_PTR>(this));
         }
     }
     SetWindowSubclass(ListView_GetHeader(reasons_), ThemeProcedure, 2, reinterpret_cast<DWORD_PTR>(this));
+    SetWindowSubclass(ListView_GetHeader(history_), ThemeProcedure, 2, reinterpret_cast<DWORD_PTR>(this));
     SetDpi(dpi); RefreshTheme(); Layout(); Update(state_);
     return footer_ != nullptr;
 }
@@ -338,19 +404,26 @@ void DashboardControls::SetDpi(UINT dpi) {
         HFONT font = body_font_;
         if (control.id == kStatusTitle) { font = title_font_; }
         else if (control.id == kReasonsTitle || control.id == kAgentsTitle || control.id == kSettingsTitle ||
+                 control.id == kEmptyTitle || control.id == kHistoryTitle || control.id == kHealthTitle ||
+                 (control.id >= kHealthName && control.id < kHealthName + 5) ||
                  control.id == kManualStatus || (control.id >= kProviderName && control.id < kProviderName + 5)) {
             font = heading_font_;
         } else if (control.id == kStatusDetail || control.id == kReasonsCount || control.id == kManualHint ||
                    control.id == kAgentsHint || control.id == kEmptyHint || control.id == kReleaseHint ||
+                   control.id == kHealthHint || control.id == kHistoryHint || control.id == kHistoryDetail ||
+                   control.id == kModeCaption || control.id == kDelayCaption ||
+                   (control.id >= kHealthSignal && control.id < kHealthDetail + 5) ||
                    (control.id >= kProviderDetail && control.id < kProviderDetail + 5) ||
                    (control.id >= kSettingHint && control.id < kSettingHint + 3)) { font = small_font_; }
         SendMessageW(control.window, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         if ((control.id >= kModeFirst && control.id < kModeFirst + 5) || control.id == kAppearance ||
+            (control.id >= kProviderDelay && control.id < kProviderDelay + 5) ||
             control.id == kManualDuration || control.id == kReleaseDelay) {
             SendMessageW(control.window, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), Scale(22));
             SendMessageW(control.window, CB_SETITEMHEIGHT, 0, Scale(22));
         }
     }
+    if (tabs_) { TabCtrl_SetPadding(tabs_, Scale(14), Scale(5)); }
     Layout();
 }
 
@@ -359,7 +432,7 @@ void DashboardControls::RefreshTheme() {
     if (background_ != nullptr) { DeleteObject(background_); }
     background_ = CreateSolidBrush(palette_.background);
     for (const auto& control : controls_) {
-        SetWindowTheme(control.window, palette_.dark ? L"" : control.id == kReasons ? L"Explorer" : nullptr,
+        SetWindowTheme(control.window, palette_.dark ? L"" : (control.id == kReasons || control.id == kHistory) ? L"Explorer" : nullptr,
             palette_.dark ? L"" : nullptr);
     }
     page_color_ = palette_.page;
@@ -385,10 +458,11 @@ void DashboardControls::RefreshTheme() {
     if (theme != nullptr) { CloseThemeData(theme); }
     if (page_brush_ != nullptr) { DeleteObject(page_brush_); }
     page_brush_ = CreateSolidBrush(page_color_);
-    if (reasons_ != nullptr) {
-        ListView_SetBkColor(reasons_, palette_.background);
-        ListView_SetTextBkColor(reasons_, palette_.background);
-        ListView_SetTextColor(reasons_, palette_.text);
+    for (HWND list : {reasons_, history_}) {
+        if (!list) { continue; }
+        ListView_SetBkColor(list, palette_.background);
+        ListView_SetTextBkColor(list, palette_.background);
+        ListView_SetTextColor(list, palette_.text);
     }
     const BOOL dark_caption = palette_.dark ? TRUE : FALSE;
     DwmSetWindowAttribute(parent_, 20, &dark_caption, sizeof(dark_caption));
@@ -425,7 +499,7 @@ void DashboardControls::Layout() {
     const int list_top = top + Scale(32), manual_top = bottom - Scale(116);
     const int list_bottom = manual_top - Scale(14);
     Place(kReasons, left, list_top, width, list_bottom - list_top);
-    const int empty_top = list_top + std::max(Scale(26), (list_bottom - list_top) / 2 - Scale(15));
+    const int empty_top = list_top + std::max(0, (list_bottom - list_top - Scale(46)) / 2);
     Place(kEmptyTitle, left + Scale(24), empty_top, width - Scale(48), Scale(22));
     Place(kEmptyHint, left + Scale(24), empty_top + Scale(26), width - Scale(48), Scale(20));
     Place(kManualGroup, left, manual_top, width, Scale(116));
@@ -442,12 +516,32 @@ void DashboardControls::Layout() {
     Place(kReleaseLabel, right - Scale(176), top, Scale(176), Scale(19));
     Place(kReleaseDelay, right - Scale(176), top + Scale(22), Scale(176), Scale(220));
     Place(kReleaseHint, left, top + Scale(42), width - Scale(188), Scale(17));
+    Place(kModeCaption, right - Scale(256), top + Scale(61), Scale(124), Scale(19));
+    Place(kDelayCaption, right - Scale(120), top + Scale(61), Scale(120), Scale(19));
+    const int row_height = std::clamp((bottom - top - Scale(80)) / 5, Scale(37), Scale(58));
     for (int index = 0; index < 5; ++index) {
-        const int row = top + Scale(66 + index * 37);
-        Place(kProviderName + index, left, row, width - Scale(180), Scale(19));
-        Place(kProviderDetail + index, left, row + Scale(19), width - Scale(180), Scale(17));
-        Place(kModeFirst + index, right - Scale(156), row + Scale(3), Scale(156), Scale(150));
+        const int row = top + Scale(80) + row_height * index + (row_height - Scale(37)) / 2;
+        Place(kProviderName + index, left, row, width - Scale(264), Scale(19));
+        Place(kProviderDetail + index, left, row + Scale(19), width - Scale(264), Scale(17));
+        Place(kModeFirst + index, right - Scale(256), row + Scale(4), Scale(124), Scale(150));
+        Place(kProviderDelay + index, right - Scale(120), row + Scale(4), Scale(120), Scale(230));
     }
+    Place(kHealthTitle, left, top, width - Scale(125), Scale(22));
+    Place(kHealthHint, left, top + Scale(24), width - Scale(125), Scale(20));
+    Place(kCheckHealth, right - Scale(112), top, Scale(112), Scale(30));
+    const int check_height = (bottom - top - Scale(48)) / 5;
+    for (int i = 0; i < 5; ++i) {
+        const int y = top + Scale(48) + i * check_height + (check_height - Scale(38)) / 2;
+        Place(kHealthName + i, left, y, Scale(150), Scale(19));
+        Place(kHealthStatus + i, left + Scale(153), y, Scale(107), Scale(19));
+        Place(kHealthSignal + i, left + Scale(262), y + Scale(1), width - Scale(262), Scale(19));
+        Place(kHealthDetail + i, left, y + Scale(20), width, Scale(18));
+    }
+    Place(kHistoryTitle, left, top, width - Scale(125), Scale(22));
+    Place(kHistoryHint, left, top + Scale(24), width - Scale(125), Scale(20));
+    Place(kRefreshHistory, right - Scale(112), top, Scale(112), Scale(30));
+    Place(kHistory, left, top + Scale(51), width, bottom - top - Scale(98));
+    Place(kHistoryDetail, left, bottom - Scale(39), width, Scale(39));
     Place(kSettingsTitle, left, top, width, Scale(24));
     Place(kAppearanceLabel, left, top + Scale(36), Scale(160), Scale(26));
     Place(kAppearance, right - Scale(200), top + Scale(33), Scale(200), Scale(150));
@@ -469,17 +563,31 @@ void DashboardControls::Layout() {
 void DashboardControls::LayoutReasonColumns() {
     if (reasons_ == nullptr) { return; }
     RECT area{}; GetClientRect(reasons_, &area);
-    const int status = Scale(142), signal = Scale(124);
+    const int status = Scale(166), signal = Scale(124);
     ListView_SetColumnWidth(reasons_, 0, std::max(Scale(150), static_cast<int>(area.right) - signal - status - 1));
     ListView_SetColumnWidth(reasons_, 1, signal); ListView_SetColumnWidth(reasons_, 2, status);
+    if (history_) {
+        GetClientRect(history_, &area);
+        ListView_SetColumnWidth(history_, 0, Scale(90));
+        ListView_SetColumnWidth(history_, 1, Scale(143));
+        ListView_SetColumnWidth(history_, 2, std::max(1, static_cast<int>(area.right) - Scale(90) - Scale(143) - 1));
+    }
+}
+bool DashboardControls::ShouldShow(const Control& control) const {
+    if (control.page >= 0 && control.page != static_cast<int>(page_)) { return false; }
+    switch (control.id) {
+        case kReasons: case kReasonsCount: return !activity_.empty();
+        case kEmptyTitle: case kEmptyHint: return activity_.empty();
+        case kManualHours: case kManualHoursLabel: return SendMessageW(Find(kManualDuration), CB_GETCURSEL, 0, 0) == 7;
+        default: return true;
+    }
 }
 void DashboardControls::ApplyVisibility() {
     for (const auto& control : controls_) {
-        const bool visible = (control.page < 0 || control.page == static_cast<int>(page_)) &&
-            ((control.id != kEmptyTitle && control.id != kEmptyHint) || activity_.empty()) &&
-            ((control.id != kManualHours && control.id != kManualHoursLabel) ||
-             SendMessageW(Find(kManualDuration), CB_GETCURSEL, 0, 0) == 7);
-        ShowWindow(control.window, visible ? SW_SHOWNA : SW_HIDE);
+        const bool visible = ShouldShow(control);
+        if (((GetWindowLongPtrW(control.window, GWL_STYLE) & WS_VISIBLE) != 0) != visible) {
+            ShowWindow(control.window, visible ? SW_SHOWNA : SW_HIDE);
+        }
     }
 }
 void DashboardControls::SelectPage(DashboardPage page) {
@@ -489,6 +597,7 @@ void DashboardControls::SelectPage(DashboardPage page) {
 }
 void DashboardControls::Update(const DashboardState& state) {
     const auto old_appearance = state_.settings.appearance;
+    const bool history_changed = state_.history != state.history;
     const bool manual_changed = state.manual_active &&
         (!state_.manual_active || state.manual_deadline != state_.manual_deadline);
     state_ = state; state_.page = page_;
@@ -517,23 +626,45 @@ void DashboardControls::Update(const DashboardState& state) {
     if (!SendMessageW(Find(kAppearance), CB_GETDROPPEDSTATE, 0, 0)) {
         SendMessageW(Find(kAppearance), CB_SETCURSEL, static_cast<WPARAM>(state_.settings.appearance), 0);
     }
-    const bool grace_only = !state_.latches.empty() && std::all_of(state_.latches.begin(), state_.latches.end(),
-        [](const auto& latch) { return latch.in_grace_period; });
-    TextValue(kStatusTitle, !state_.system_request_accepted || (!state_.active && !state_.display_request_accepted) ? L"Sleep protection needs attention" :
-        state_.active ? (grace_only ? L"Finishing protection" : L"Sleep protection is on") : L"Ready when your agents are");
-    std::wstring detail;
+    const bool tracking = std::any_of(kProviders.begin(), kProviders.end(),
+        [this](Provider provider) { return state_.settings.IsProviderEnabled(provider); });
+    std::wstring title, detail;
     if (!state_.system_request_accepted) {
-        detail = L"Windows rejected the request (error " + std::to_wstring(state_.system_request_error) + L"). Retrying.";
-    } else if (!state_.active && !state_.display_request_accepted) {
-        detail = L"Windows could not release the display request (error " + std::to_wstring(state_.display_request_error) + L"). Retrying.";
+        title = L"Sleep protection needs attention";
+        detail = L"Windows power request failed (error " + std::to_wstring(state_.system_request_error) + L"). Retrying.";
+    } else if (!state_.display_request_accepted) {
+        title = state_.active ? L"Display needs attention" : L"Sleep protection needs attention";
+        if (state_.active) { detail = L"PC protected. "; }
+        detail += state_.active && state_.keep_display_on ? L"Display request failed" : L"Display release failed";
+        detail += L" (error " + std::to_wstring(state_.display_request_error) + L"). Retrying.";
     } else if (state_.active) {
-        detail = state_.keep_display_on ? L"Your PC and display are staying awake." : L"Your PC stays awake. The display may turn off.";
-        if (!state_.display_request_accepted) { detail += L" Display request failed."; }
-    } else { detail = L"Normal sleep settings apply. Agent monitoring is on."; }
+        const Latch* final = state_.manual_active ? nullptr : FinalGrace(state_.latches);
+        title = final ? ReleaseCountdown(final->expires_at, state_.now) : L"Sleep protection is on";
+        if (final) {
+            detail = L"Protection ends if no new work starts. ";
+        } else {
+            detail = L"Your PC stays awake. ";
+        }
+        detail += state_.keep_display_on ? L"The display stays on." : L"The display may turn off.";
+    } else {
+        title = tracking ? L"Ready when your agents are" : L"Agent tracking is off";
+        detail = tracking ? L"Normal sleep settings apply. Agent monitoring is on." :
+            L"Normal sleep settings apply. You can still start a manual override.";
+    }
+    TextValue(kStatusTitle, title);
     TextValue(kStatusDetail, detail);
     UpdateManualControls();
     UpdateReleaseDelay();
-    TextValue(kEmptyHint, state_.manual_active ? L"Manual override is keeping your PC awake." : L"New work appears here automatically.");
+    UpdateDiagnostics(history_changed);
+    TextValue(kEmptyTitle, tracking ? L"No active agents" : L"No agents monitored");
+    if (!tracking) {
+        TextValue(kEmptyHint, L"Choose a tracking mode on the Agents tab.");
+    } else if (state_.manual_active) {
+        TextValue(kEmptyHint, state_.system_request_accepted ?
+            L"Only manual override is keeping your PC awake." : L"Manual override is waiting for Windows protection.");
+    } else {
+        TextValue(kEmptyHint, L"New work appears here automatically.");
+    }
     for (std::size_t index = 0; index < kProviders.size(); ++index) {
         HWND combo = Find(kModeFirst + static_cast<int>(index));
         const int selection = ModeIndex(state_.settings.ProviderMode(kProviders[index]));
@@ -575,7 +706,73 @@ void DashboardControls::UpdateReasonRows() {
     TextValue(kReasonsCount, std::to_wstring(activity_.size()) + (activity_.size() == 1 ? L" source" : L" sources"));
 }
 
+void DashboardControls::UpdateDiagnostics(bool history_changed) {
+    EnableWindow(Find(kCheckHealth), !state_.checking_health);
+    EnableWindow(Find(kRefreshHistory), !state_.reading_history);
+    TextValue(kHealthHint, state_.checking_health ? L"Checking local configuration…" :
+        state_.health ? L"Checked " + state_.checked_at + L" · Signals since AgentLatch started" :
+        state_.checked_at.empty() ? L"Run a local check. No tasks will start." : state_.checked_at);
+    for (std::size_t i = 0; i < kProviders.size(); ++i) {
+        const int index = static_cast<int>(i);
+        const auto& signal = state_.signals[i];
+        const auto* check = state_.health ? &(*state_.health)[i] : nullptr;
+        std::wstring recent;
+        if (!signal.last_hook.empty()) { recent = L"Hook " + signal.last_hook; }
+        if (!signal.last_detection.empty()) {
+            if (!recent.empty()) { recent += L"   ·   "; }
+            recent += signal.last_detection;
+        }
+        if (recent.empty()) { recent = L"No signal yet"; }
+        if (!state_.settings.IsProviderEnabled(kProviders[i])) { recent = L"Tracking off"; }
+        TextValue(kHealthName + index, kProviderLabels[i]);
+        TextValue(kHealthStatus + index, check ? check->status : L"—");
+        TextValue(kHealthSignal + index, recent);
+        TextValue(kHealthDetail + index, check ? check->detail : L"");
+    }
+    TextValue(kHistoryTitle, state_.history ? L"Sleep history  ·  Updated " + state_.history_at : L"Sleep history");
+    TextValue(kHistoryHint, state_.reading_history ? L"Reading local events…" :
+        state_.history ? state_.history->summary :
+        state_.history_at.empty() ? L"Refresh to check the last 24 hours." : state_.history_at);
+    if (!history_changed) { return; }
+    ListView_DeleteAllItems(history_);
+    if (state_.history) {
+        int row = 0;
+        for (const auto& entry : state_.history->rows) {
+            LVITEMW item{}; item.mask = LVIF_TEXT; item.iItem = row;
+            item.pszText = const_cast<wchar_t*>(entry.time.c_str());
+            ListView_InsertItem(history_, &item);
+            SetCell(history_, row, 1, entry.event);
+            SetCell(history_, row, 2, entry.detail);
+            ++row;
+        }
+    }
+    TextValue(kHistoryDetail, state_.history && !state_.history->rows.empty() ?
+        L"Select an event for details. A previous power request does not prove why Windows slept." :
+        L"No events available. Missing records do not rule out sleep.");
+}
+
 void DashboardControls::UpdateReleaseDelay() {
+    for (std::size_t index = 0; index < kProviders.size(); ++index) {
+        HWND delay = Find(kProviderDelay + static_cast<int>(index));
+        if (SendMessageW(delay, CB_GETDROPPEDSTATE, 0, 0)) { continue; }
+        const DWORD value = state_.settings.ProviderDelayOverride(kProviders[index]);
+        int choice = 0;
+        for (std::size_t i = 0; i < kReleaseSeconds.size(); ++i) {
+            if (value == kReleaseSeconds[i]) { choice = static_cast<int>(i) + 1; }
+        }
+        if (value && !choice) {
+            const std::wstring label = std::to_wstring(value) + L" sec";
+            if (SendMessageW(delay, CB_GETCOUNT, 0, 0) > 7 && SendMessageW(delay, CB_GETITEMDATA, 7, 0) != value) {
+                SendMessageW(delay, CB_DELETESTRING, 7, 0);
+            }
+            if (SendMessageW(delay, CB_GETCOUNT, 0, 0) == 7) {
+                SendMessageW(delay, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+                SendMessageW(delay, CB_SETITEMDATA, 7, value);
+            }
+            choice = 7;
+        } else if (SendMessageW(delay, CB_GETCOUNT, 0, 0) > 7) { SendMessageW(delay, CB_DELETESTRING, 7, 0); }
+        if (SendMessageW(delay, CB_GETCURSEL, 0, 0) != choice) { SendMessageW(delay, CB_SETCURSEL, choice, 0); }
+    }
     HWND combo = Find(kReleaseDelay);
     if (SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0)) { return; }
     const DWORD seconds = std::clamp<DWORD>(state_.settings.activity_grace_seconds, 30, 1800);
@@ -603,6 +800,15 @@ void DashboardControls::UpdateReleaseDelay() {
 
 bool DashboardControls::HandleNotify(const NMHDR* notification, LRESULT* result) {
     if (result != nullptr) { *result = 0; }
+    if (notification && notification->hwndFrom == history_ && notification->code == LVN_ITEMCHANGED && state_.history) {
+        const auto* item = reinterpret_cast<const NMLISTVIEW*>(notification);
+        if ((item->uChanged & LVIF_STATE) && (item->uNewState & LVIS_SELECTED) &&
+            item->iItem >= 0 && static_cast<std::size_t>(item->iItem) < state_.history->rows.size()) {
+            const auto& entry = state_.history->rows[static_cast<std::size_t>(item->iItem)];
+            TextValue(kHistoryDetail, entry.time + L"  ·  " + entry.event + L"  ·  " + entry.detail);
+        }
+        return true;
+    }
     if (notification != nullptr && notification->hwndFrom == reasons_ &&
         notification->code == LVN_ITEMCHANGING && result != nullptr) {
         const auto* item = reinterpret_cast<const NMLISTVIEW*>(notification);
@@ -627,6 +833,8 @@ UiAction DashboardControls::ActionForCommand(WPARAM command) const {
         case kDiagnostics: return UiAction::OpenDiagnostics;
         case kRepair: return UiAction::SetupHooks;
         case kStatusReport: return UiAction::SaveStatusReport;
+        case kCheckHealth: return UiAction::CheckHealth;
+        case kRefreshHistory: return UiAction::RefreshHistory;
         default: return UiAction::None;
     }
 }
@@ -665,10 +873,16 @@ void DashboardControls::UpdateManualControls() {
     std::wstring hint;
     if (!valid) { hint = L"Enter a whole number from 1 to 168 hours."; }
     else if (!state_.manual_active) { hint = L"Choose a duration, then Start. Resets when Windows restarts."; }
-    else if (changed) { hint = L"Update duration replaces this session starting now. Stop stays available."; }
-    else if (manual_feedback_ == ManualFeedback::Started) { hint = L"Started. Manual override is on; no further action is needed."; }
-    else if (manual_feedback_ == ManualFeedback::Updated) { hint = L"Duration updated. Manual override is on."; }
-    else { hint = L"Manual override is on. Change the duration only if needed."; }
+    else if (changed) { hint = L"Select Update duration to replace the current timer starting now."; }
+    else if (!state_.system_request_accepted) { hint = L"Override requested. Windows has not confirmed sleep protection."; }
+    else {
+        if (manual_feedback_ == ManualFeedback::Started) { hint = L"Started. "; }
+        if (manual_feedback_ == ManualFeedback::Updated) { hint = L"Duration updated. "; }
+        const bool other_sources = std::any_of(state_.latches.begin(), state_.latches.end(),
+            [](const Latch& latch) { return latch.id != L"manual:keep-awake"; });
+        hint += other_sources ? L"Stop ends only the override. Other sources stay active." :
+            L"Stop ends the override and restores normal sleep settings.";
+    }
     TextValue(kManualHint, hint);
 }
 
@@ -718,11 +932,18 @@ HBRUSH DashboardControls::ControlColor(HDC dc, HWND control) const {
     const int id = GetDlgCtrlID(control);
     bool page = false;
     for (const auto& entry : controls_) { if (entry.window == control) { page = entry.page >= 0; break; } }
-    if (id == kEmptyTitle || id == kEmptyHint || (id >= kModeFirst && id < kModeFirst + 5)) { page = false; }
+    if ((id >= kModeFirst && id < kModeFirst + 5) || (id >= kProviderDelay && id < kProviderDelay + 5)) { page = false; }
+    COLORREF status = palette_.text;
+    if (id >= kHealthStatus && id < kHealthStatus + 5 && state_.health) {
+        const auto& label = (*state_.health)[static_cast<std::size_t>(id - kHealthStatus)].status;
+        status = label == L"Configured" || label == L"Built-in" ? palette_.accent : palette_.warning;
+    }
     SetTextColor(dc, id == kStatusTitle ? StatusColor(state_) :
+        id == kHealthHint || id == kHistoryHint || id == kHistoryDetail ||
+        id == kModeCaption || id == kDelayCaption || (id >= kHealthDetail && id < kHealthDetail + 5) ||
         id == kStatusDetail || id == kManualHint || id == kReasonsCount || id == kAgentsHint || id == kEmptyHint || id == kReleaseHint ||
         (id >= kProviderDetail && id < kProviderDetail + 5) || (id >= kSettingHint && id < kSettingHint + 3) ?
-        palette_.muted : palette_.text);
+        palette_.muted : status);
     SetBkColor(dc, page ? page_color_ : palette_.background);
     return page ? page_brush_ : background_;
 }
@@ -740,10 +961,24 @@ bool DashboardControls::ReadReleaseDelayChange(WPARAM command, DWORD* seconds) c
     if (value < 30 || value > 1800) { return false; }
     *seconds = static_cast<DWORD>(value); return true;
 }
+bool DashboardControls::ReadProviderDelayChange(WPARAM command, Provider* provider, DWORD* seconds) const {
+    const int index = LOWORD(command) - kProviderDelay;
+    if (!provider || !seconds || index < 0 || index >= 5 || HIWORD(command) != CBN_SELCHANGE) { return false; }
+    HWND combo = Find(kProviderDelay + index);
+    const auto choice = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+    if (choice < 0 || choice > 7) { return false; }
+    const auto value = choice == 7 ? SendMessageW(combo, CB_GETITEMDATA, 7, 0) :
+        static_cast<LRESULT>(choice ? kReleaseSeconds[static_cast<std::size_t>(choice - 1)] : 0);
+    if (choice && (value < 30 || value > 1800)) { return false; }
+    *provider = kProviders[static_cast<std::size_t>(index)];
+    *seconds = static_cast<DWORD>(value);
+    return true;
+}
 bool DashboardControls::TranslateKey(const MSG& message) {
     if (message.message == WM_KEYDOWN && message.wParam == VK_TAB && (GetKeyState(VK_CONTROL) & 0x8000)) {
-        const int direction = (GetKeyState(VK_SHIFT) & 0x8000) ? 2 : 1;
-        SelectPage(static_cast<DashboardPage>((static_cast<int>(page_) + direction) % 3)); SetFocus(tabs_); return true;
+        const int count = TabCtrl_GetItemCount(tabs_);
+        const int direction = (GetKeyState(VK_SHIFT) & 0x8000) ? count - 1 : 1;
+        SelectPage(static_cast<DashboardPage>((static_cast<int>(page_) + direction) % count)); SetFocus(tabs_); return true;
     }
     return false;
 }
@@ -764,11 +999,7 @@ bool DashboardControls::ValidateLayout() const {
         MapWindowPoints(nullptr, parent_, reinterpret_cast<POINT*>(&bounds), 2);
         if (bounds.left < 0 || bounds.top < 0 || bounds.right > client.right ||
             bounds.bottom > client.bottom || bounds.right <= bounds.left || bounds.bottom <= bounds.top) { return false; }
-        const bool visible = (control.page < 0 || control.page == static_cast<int>(page_)) &&
-            ((control.id != kEmptyTitle && control.id != kEmptyHint) || activity_.empty()) &&
-            ((control.id != kManualHours && control.id != kManualHoursLabel) ||
-             SendMessageW(Find(kManualDuration), CB_GETCURSEL, 0, 0) == 7);
-        if (((GetWindowLongPtrW(control.window, GWL_STYLE) & WS_VISIBLE) != 0) != visible) { return false; }
+        if (((GetWindowLongPtrW(control.window, GWL_STYLE) & WS_VISIBLE) != 0) != ShouldShow(control)) { return false; }
     }
     return true;
 }

@@ -14,6 +14,24 @@ constexpr wchar_t kManualSessionKey[] = L"ManualSession";
 constexpr wchar_t kManualSessionValue[] = L"UntilUtc";
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValue[] = L"AgentLatch";
+constexpr wchar_t kDefaultDelayValue[] = L"ActivityGraceSeconds";
+
+struct Preference {
+    Provider provider;
+    const wchar_t* mode;
+    const wchar_t* legacy;
+    const wchar_t* delay;
+};
+constexpr std::array preferences{
+    Preference{Provider::Codex, L"ModeCodex", L"DetectCodex", L"ActivityGraceSecondsCodex"},
+    Preference{Provider::ClaudeCode, L"ModeClaude", L"DetectClaude", L"ActivityGraceSecondsClaude"},
+    Preference{Provider::Cursor, L"ModeCursor", L"DetectCursor", L"ActivityGraceSecondsCursor"},
+    Preference{Provider::OpenCode, L"ModeOpenCode", L"DetectOpenCode", L"ActivityGraceSecondsOpenCode"},
+    Preference{Provider::GeminiCli, L"ModeGemini", L"DetectGemini", L"ActivityGraceSecondsGemini"}};
+
+bool IsDelay(DWORD value) {
+    return value >= Settings::kMinimumDelay && value <= Settings::kMaximumDelay;
+}
 
 using RegistryQuery = decltype(&RegQueryValueExW);
 
@@ -59,6 +77,15 @@ bool WriteDword(HKEY key, const wchar_t* name, DWORD value) {
                key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value)) == ERROR_SUCCESS;
 }
 
+bool SaveDelay(const wchar_t* name, DWORD value) {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) { return false; }
+    const bool saved = WriteDword(key, name, value);
+    RegCloseKey(key);
+    return saved;
+}
+
 bool LoadSettings(Settings& target, RegistryQuery query = RegQueryValueExW) {
     // Always start from defaults: a missing value must not retain an old mode.
     // Commit once, only after the entire registry snapshot was read successfully.
@@ -96,14 +123,16 @@ bool LoadSettings(Settings& target, RegistryQuery query = RegQueryValueExW) {
     if (manual_key != nullptr) { RegCloseKey(manual_key); }
     snapshot.manual_keep_awake = manual_value != 0;
     snapshot.manual_end_utc_milliseconds = manual_value > 1 ? manual_value : 0;
-    snapshot.codex_mode = ReadDetectionMode(key, L"ModeCodex", L"DetectCodex", snapshot.codex_mode, &valid, query);
     const DWORD appearance_value = ReadDword(key, L"Appearance", 0, &valid, query);
     snapshot.appearance = appearance_value <= 2 ? static_cast<Appearance>(appearance_value) : Appearance::System;
-    snapshot.claude_mode = ReadDetectionMode(key, L"ModeClaude", L"DetectClaude", snapshot.claude_mode, &valid, query);
-    snapshot.cursor_mode = ReadDetectionMode(key, L"ModeCursor", L"DetectCursor", snapshot.cursor_mode, &valid, query);
-    snapshot.opencode_mode = ReadDetectionMode(key, L"ModeOpenCode", L"DetectOpenCode", snapshot.opencode_mode, &valid, query);
-    snapshot.gemini_mode = ReadDetectionMode(key, L"ModeGemini", L"DetectGemini", snapshot.gemini_mode, &valid, query);
-    snapshot.activity_grace_seconds = std::clamp<DWORD>(ReadDword(key, L"ActivityGraceSeconds", 180, &valid, query), 30, 1800);
+    snapshot.activity_grace_seconds = std::clamp<DWORD>(
+        ReadDword(key, kDefaultDelayValue, snapshot.activity_grace_seconds, &valid, query),
+        Settings::kMinimumDelay, Settings::kMaximumDelay);
+    for (const auto& item : preferences) {
+        snapshot.SetProviderMode(item.provider, ReadDetectionMode(key, item.mode, item.legacy,
+            snapshot.ProviderMode(item.provider), &valid, query));
+        snapshot.SetProviderDelay(item.provider, ReadDword(key, item.delay, Settings::kInheritDelay, &valid, query));
+    }
     snapshot.codex_integration_expected = ReadDword(key, L"IntegrationExpectedCodex", 0, &valid, query) != 0;
     snapshot.codex_hook_seen = ReadDword(key, L"HookSeenCodex", 0, &valid, query) != 0;
     snapshot.claude_integration_expected = ReadDword(key, L"IntegrationExpectedClaude", 0, &valid, query) != 0;
@@ -115,6 +144,9 @@ bool LoadSettings(Settings& target, RegistryQuery query = RegQueryValueExW) {
 }
 
 bool SameSettings(const Settings& left, const Settings& right) {
+    for (const auto& item : preferences) {
+        if (left.ProviderDelayOverride(item.provider) != right.ProviderDelayOverride(item.provider)) { return false; }
+    }
     return left.appearance == right.appearance && left.keep_display_on == right.keep_display_on &&
         left.notifications == right.notifications && left.manual_keep_awake == right.manual_keep_awake &&
         left.manual_end_utc_milliseconds == right.manual_end_utc_milliseconds &&
@@ -132,17 +164,8 @@ LSTATUS WINAPI QueryWithInjectedFailure(HKEY key, LPCWSTR name, LPDWORD reserved
 }
 
 bool RunTrackingModeSettingsTests(HKEY test_root) {
-    // This is the newly-created unique test subtree's real handle, not HKCU.
-    // All fixture edits/deletes below stay relative to it even if redirection
-    // ever changes; only the production Load/Save calls exercise redirected HKCU.
+    // Only the production Load/Save calls exercise redirected HKCU.
     if (test_root == nullptr || test_root == HKEY_CURRENT_USER) { return false; }
-    struct Preference { Provider provider; const wchar_t* mode; const wchar_t* legacy; };
-    constexpr std::array preferences{
-        Preference{Provider::Codex, L"ModeCodex", L"DetectCodex"},
-        Preference{Provider::ClaudeCode, L"ModeClaude", L"DetectClaude"},
-        Preference{Provider::Cursor, L"ModeCursor", L"DetectCursor"},
-        Preference{Provider::OpenCode, L"ModeOpenCode", L"DetectOpenCode"},
-        Preference{Provider::GeminiCli, L"ModeGemini", L"DetectGemini"}};
     bool success = true;
     // Rotate mixed values so every provider round-trips Off, Tasks and Open.
     for (std::size_t rotation = 0; rotation < 3; ++rotation) {
@@ -152,6 +175,7 @@ bool RunTrackingModeSettingsTests(HKEY test_root) {
         saved.activity_grace_seconds = 75;
         for (std::size_t index = 0; index < preferences.size(); ++index) {
             saved.SetProviderMode(preferences[index].provider, static_cast<DetectionMode>((index + rotation) % 3));
+            saved.SetProviderDelay(preferences[index].provider, static_cast<DWORD>(30 + index + rotation));
         }
         Settings loaded;
         success = saved.Save() && loaded.Load() && SameSettings(saved, loaded) && success;
@@ -165,6 +189,38 @@ bool RunTrackingModeSettingsTests(HKEY test_root) {
         RegCloseKey(key);
         // Explicit modes, including Off and Open, take precedence over legacy flags.
         success = loaded.Load() && SameSettings(saved, loaded) && success;
+        // A single change must not rewrite other agents or manual/appearance settings
+        // from a stale caller snapshot.
+        Settings separate;
+        for (const auto& preference : preferences) {
+            const auto next = NextDetectionMode(saved.ProviderMode(preference.provider));
+            saved.SetProviderMode(preference.provider, next);
+            success = separate.SaveProviderMode(preference.provider, next) &&
+                separate.ProviderMode(preference.provider) == next &&
+                loaded.Load() && SameSettings(saved, loaded) && success;
+        }
+        success = !separate.SaveProviderMode(Provider::External, DetectionMode::Off) &&
+            !separate.SaveProviderMode(Provider::ClaudeCode, static_cast<DetectionMode>(99)) &&
+            loaded.Load() && SameSettings(saved, loaded) && success;
+        // Save via a stale caller: one delay must not overwrite other agents,
+        // display settings, manual state, tracking modes, or the global default.
+        for (const auto& item : preferences) {
+            saved.SetProviderDelay(item.provider, 1800);
+            success = separate.SaveProviderDelay(item.provider, 1800) &&
+                loaded.Load() && SameSettings(saved, loaded) &&
+                loaded.HookDelay(item.provider) == 1800 && loaded.EffectiveDelay(item.provider) == 1800 && success;
+        }
+        saved.SetProviderDelay(Provider::Codex, Settings::kInheritDelay);
+        saved.activity_grace_seconds = 120;
+        success = separate.SaveProviderDelay(Provider::Codex, Settings::kInheritDelay) &&
+            separate.SaveDefaultDelay(120) && !separate.SaveDefaultDelay(0) &&
+            !separate.SaveProviderDelay(Provider::ClaudeCode, 29) &&
+            !separate.SaveProviderDelay(Provider::ClaudeCode, 1801) &&
+            !separate.SaveProviderDelay(Provider::External, 30) &&
+            !separate.SaveProviderDelay(Provider::Manual, 30) &&
+            separate.HookDelay(Provider::ClaudeCode) == 1800 && loaded.Load() &&
+            SameSettings(saved, loaded) && loaded.EffectiveDelay(Provider::Codex) == 120 &&
+            loaded.HookDelay(Provider::Codex) == 5 && loaded.EffectiveDelay(Provider::ClaudeCode) == 1800 && success;
     }
 
     HKEY key = nullptr;
@@ -177,11 +233,17 @@ bool RunTrackingModeSettingsTests(HKEY test_root) {
         success = (index % 2 == 0 ?
             RegSetValueExW(key, preference.mode, 0, REG_SZ, reinterpret_cast<const BYTE*>(malformed), sizeof(malformed)) == ERROR_SUCCESS :
             WriteDword(key, preference.mode, 99)) && success;
+        success = (index % 2 == 0 ?
+            RegSetValueExW(key, preference.delay, 0, REG_SZ, reinterpret_cast<const BYTE*>(malformed), sizeof(malformed)) == ERROR_SUCCESS :
+            WriteDword(key, preference.delay, 1801)) && success;
     }
     RegCloseKey(key);
     Settings legacy_fallback;
     success = legacy_fallback.Load() && success;
     for (std::size_t index = 0; index < preferences.size(); ++index) {
+        success = legacy_fallback.ProviderDelayOverride(preferences[index].provider) == Settings::kInheritDelay &&
+            legacy_fallback.EffectiveDelay(preferences[index].provider) == 120 &&
+            legacy_fallback.HookDelay(preferences[index].provider) == 5 && success;
         success = legacy_fallback.ProviderMode(preferences[index].provider) ==
             (index % 2 == 0 ? DetectionMode::Off : DetectionMode::Tasks) && success;
     }
@@ -190,6 +252,7 @@ bool RunTrackingModeSettingsTests(HKEY test_root) {
     existing.keep_display_on = false; existing.notifications = true;
     existing.manual_keep_awake = true; existing.manual_end_utc_milliseconds = 123456789;
     existing.appearance = Appearance::Light; existing.activity_grace_seconds = 600;
+    existing.SetProviderDelay(Provider::Cursor, 60);
     existing.codex_integration_expected = existing.codex_hook_seen = true;
     existing.claude_integration_expected = existing.claude_hook_seen = true;
     for (const auto& preference : preferences) { existing.SetProviderMode(preference.provider, DetectionMode::Open); }
@@ -216,6 +279,60 @@ bool RunTrackingModeSettingsTests(HKEY test_root) {
 }  // namespace
 
 bool Settings::Load() { return LoadSettings(*this); }
+
+DWORD Settings::ProviderDelayOverride(Provider provider) const {
+    const auto index = static_cast<std::size_t>(provider);
+    return index < provider_delays_.size() ? provider_delays_[index] : kInheritDelay;
+}
+
+DWORD Settings::EffectiveDelay(Provider provider) const {
+    const DWORD seconds = ProviderDelayOverride(provider);
+    return seconds == kInheritDelay ? activity_grace_seconds : seconds;
+}
+
+DWORD Settings::HookDelay(Provider provider) const {
+    const DWORD seconds = ProviderDelayOverride(provider);
+    return seconds == kInheritDelay ? kDefaultHookDelay : seconds;
+}
+
+void Settings::SetProviderDelay(Provider provider, DWORD seconds) {
+    const auto index = static_cast<std::size_t>(provider);
+    if (provider != Provider::Manual && index < provider_delays_.size()) {
+        provider_delays_[index] = IsDelay(seconds) ? seconds : kInheritDelay;
+    }
+}
+
+bool Settings::SaveDefaultDelay(DWORD seconds) {
+    if (!IsDelay(seconds) || !SaveDelay(kDefaultDelayValue, seconds)) { return false; }
+    activity_grace_seconds = seconds;
+    return true;
+}
+
+bool Settings::SaveProviderDelay(Provider provider, DWORD seconds) {
+    const auto item = std::find_if(preferences.begin(), preferences.end(),
+        [provider](const Preference& entry) { return entry.provider == provider; });
+    if (item == preferences.end() || (seconds != kInheritDelay && !IsDelay(seconds)) ||
+        !SaveDelay(item->delay, seconds)) { return false; }
+    SetProviderDelay(provider, seconds);
+    return true;
+}
+
+bool Settings::SaveProviderMode(Provider provider, DetectionMode mode) {
+    const auto item = std::find_if(preferences.begin(), preferences.end(),
+        [provider](const Preference& entry) { return entry.provider == provider; });
+    if (item == preferences.end() || mode > DetectionMode::Open) { return false; }
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) { return false; }
+    const bool saved = WriteDword(key, item->mode, static_cast<DWORD>(mode));
+    if (saved) {
+        // The Mode value is authoritative; the v0.1 compatibility flag is best-effort.
+        WriteDword(key, item->legacy, mode == DetectionMode::Off ? 0u : 1u);
+        SetProviderMode(provider, mode);
+    }
+    RegCloseKey(key);
+    return saved;
+}
 
 bool Settings::Save() const {
     HKEY key = nullptr;
@@ -251,20 +368,15 @@ bool Settings::Save() const {
             reinterpret_cast<const BYTE*>(&manual_value), sizeof(manual_value)) == ERROR_SUCCESS && result;
         RegCloseKey(manual_key);
     } else { result = false; }
-    result = WriteDword(key, L"ModeCodex", static_cast<DWORD>(codex_mode)) && result;
     result = WriteDword(key, L"Appearance", static_cast<DWORD>(appearance)) && result;
-    result = WriteDword(key, L"ModeClaude", static_cast<DWORD>(claude_mode)) && result;
-    result = WriteDword(key, L"ModeCursor", static_cast<DWORD>(cursor_mode)) && result;
-    result = WriteDword(key, L"ModeOpenCode", static_cast<DWORD>(opencode_mode)) && result;
-    result = WriteDword(key, L"ModeGemini", static_cast<DWORD>(gemini_mode)) && result;
-    // Keep the v0.1 boolean values in sync so rolling back does not unexpectedly
-    // re-enable a provider the user turned off.
-    result = WriteDword(key, L"DetectCodex", codex_mode == DetectionMode::Off ? 0u : 1u) && result;
-    result = WriteDword(key, L"DetectClaude", claude_mode == DetectionMode::Off ? 0u : 1u) && result;
-    result = WriteDword(key, L"DetectCursor", cursor_mode == DetectionMode::Off ? 0u : 1u) && result;
-    result = WriteDword(key, L"DetectOpenCode", opencode_mode == DetectionMode::Off ? 0u : 1u) && result;
-    result = WriteDword(key, L"DetectGemini", gemini_mode == DetectionMode::Off ? 0u : 1u) && result;
-    result = WriteDword(key, L"ActivityGraceSeconds", activity_grace_seconds) && result;
+    for (const auto& item : preferences) {
+        const DetectionMode mode = ProviderMode(item.provider);
+        result = WriteDword(key, item.mode, static_cast<DWORD>(mode)) && result;
+        // Keep old booleans in sync so rollback doesn't re-enable an agent.
+        result = WriteDword(key, item.legacy, mode == DetectionMode::Off ? 0u : 1u) && result;
+        result = WriteDword(key, item.delay, ProviderDelayOverride(item.provider)) && result;
+    }
+    result = WriteDword(key, kDefaultDelayValue, activity_grace_seconds) && result;
     RegCloseKey(key);
     return result;
 }
@@ -384,10 +496,10 @@ bool RunSettingsSelfTests() {
 bool Settings::MarkHookSeen(Provider provider) {
     const wchar_t* value_name = nullptr;
     if (provider == Provider::Codex) {
-        codex_hook_seen = true;
+        if (codex_hook_seen) { return true; }
         value_name = L"HookSeenCodex";
     } else if (provider == Provider::ClaudeCode) {
-        claude_hook_seen = true;
+        if (claude_hook_seen) { return true; }
         value_name = L"HookSeenClaude";
     } else {
         return true;
@@ -408,6 +520,10 @@ bool Settings::MarkHookSeen(Provider provider) {
     }
     const bool result = WriteDword(key, value_name, 1);
     RegCloseKey(key);
+    if (result) {
+        if (provider == Provider::Codex) { codex_hook_seen = true; }
+        else { claude_hook_seen = true; }
+    }
     return result;
 }
 

@@ -2,6 +2,7 @@
 
 #include "types.h"
 
+#include <array>
 #include <string>
 
 namespace agent_latch {
@@ -14,6 +15,11 @@ enum class DetectionMode : DWORD {
 enum class Appearance : DWORD { System = 0, Light = 1, Dark = 2 };
 
 struct Settings {
+    // Zero means use the source's established default, never "release now".
+    static constexpr DWORD kInheritDelay = 0;
+    static constexpr DWORD kDefaultHookDelay = 5;
+    static constexpr DWORD kMinimumDelay = 30;
+    static constexpr DWORD kMaximumDelay = 1800;
     Appearance appearance{Appearance::System};
     bool keep_display_on{false};
     bool notifications{true};
@@ -34,6 +40,13 @@ struct Settings {
     // or malformed preferences. Read failures leave this object unchanged.
     bool Load();
     bool Save() const;
+    bool SaveProviderMode(Provider provider, DetectionMode mode);
+    bool SaveDefaultDelay(DWORD seconds);
+    bool SaveProviderDelay(Provider provider, DWORD seconds);
+    void SetProviderDelay(Provider provider, DWORD seconds);
+    DWORD ProviderDelayOverride(Provider provider) const;
+    DWORD EffectiveDelay(Provider provider) const;
+    DWORD HookDelay(Provider provider) const;
     bool RefreshIntegrationStatus();
     bool MarkHookSeen(Provider provider);
     bool CodexIntegrationPending() const;
@@ -42,6 +55,10 @@ struct Settings {
     DetectionMode ProviderMode(Provider provider) const;
     void SetProviderMode(Provider provider, DetectionMode mode);
     void CycleProviderMode(Provider provider);
+
+private:
+    // Index by Provider; Manual and External never have a configurable delay.
+    std::array<DWORD, static_cast<std::size_t>(Provider::External)> provider_delays_{};
 };
 
 DetectionMode NextDetectionMode(DetectionMode mode);

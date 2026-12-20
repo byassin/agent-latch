@@ -1,4 +1,5 @@
 #include "claude_lifecycle.h"
+#include "json_metadata.h"
 
 #include "hook_bridge.h"
 #include "win_util.h"
@@ -16,86 +17,13 @@ namespace {
 constexpr std::size_t kMaximumWorkers = 128;
 constexpr std::wstring_view kLatchPrefix = L"claude-session:";
 
-void Space(std::string_view json, std::size_t* at) {
-    while (*at < json.size() && std::isspace(static_cast<unsigned char>(json[*at]))) { ++*at; }
-}
-
-bool SkipValue(std::string_view json, std::size_t* at, unsigned int depth = 0) {
-    Space(json, at);
-    if (*at >= json.size() || depth > 64) { return false; }
-    const char first = json[(*at)++];
-    if (first == '"') {
-        while (*at < json.size()) {
-            const char ch = json[(*at)++];
-            if (ch == '"') { return true; }
-            if (static_cast<unsigned char>(ch) < 32) { return false; }
-            if (ch == '\\') {
-                if (*at >= json.size()) { return false; }
-                ++*at;
-            }
-        }
-        return false;
-    }
-    if (first == '{' || first == '[') {
-        const char end = first == '{' ? '}' : ']';
-        Space(json, at);
-        if (*at < json.size() && json[*at] == end) { ++*at; return true; }
-        for (;;) {
-            if (first == '{') {
-                Space(json, at);
-                if (*at >= json.size() || json[*at] != '"' || !SkipValue(json, at, depth + 1)) { return false; }
-                Space(json, at);
-                if (*at >= json.size() || json[(*at)++] != ':') { return false; }
-            }
-            if (!SkipValue(json, at, depth + 1)) { return false; }
-            Space(json, at);
-            if (*at >= json.size()) { return false; }
-            const char next = json[(*at)++];
-            if (next == end) { return true; }
-            if (next != ',') { return false; }
-        }
-    }
-    const std::size_t start = *at - 1;
-    while (*at < json.size() && json[*at] != ',' && json[*at] != ']' && json[*at] != '}' &&
-           !std::isspace(static_cast<unsigned char>(json[*at]))) { ++*at; }
-    const auto token = json.substr(start, *at - start);
-    return token == "true" || token == "false" || token == "null" ||
-        (!token.empty() && (token.front() == '-' || std::isdigit(static_cast<unsigned char>(token.front()))));
-}
-
-// Only direct object members may supply identity/state. A task description or
-// nested tool_input containing the same field names must never impersonate one.
-std::string_view Field(std::string_view json, std::string_view name) {
-    std::size_t at = 0;
-    Space(json, &at);
-    if (at >= json.size() || json[at++] != '{') { return {}; }
-    for (;;) {
-        Space(json, &at);
-        if (at >= json.size() || json[at] == '}') { return {}; }
-        const std::size_t key_start = at;
-        if (json[at] != '"' || !SkipValue(json, &at)) { return {}; }
-        const auto key = json.substr(key_start, at - key_start);
-        Space(json, &at);
-        if (at >= json.size() || json[at++] != ':') { return {}; }
-        Space(json, &at);
-        const std::size_t start = at;
-        if (!SkipValue(json, &at)) { return {}; }
-        if (key.size() == name.size() + 2 && key.substr(1, name.size()) == name) {
-            return json.substr(start, at - start);
-        }
-        Space(json, &at);
-        if (at >= json.size() || json[at++] != ',') { return {}; }
-    }
-}
+using metadata::Field;
+using metadata::SkipJsonSpace;
+using metadata::SkipJsonValue;
 
 std::wstring String(std::string_view json, std::string_view field) {
-    const auto value = Field(json, field);
-    if (value.empty() || value.front() != '"') { return {}; }
     std::wstring result;
-    std::string wrapped = "{\"v\":";
-    wrapped.append(value);
-    wrapped.push_back('}');
-    ExtractJsonString(wrapped, "v", &result);
+    ExtractJsonString(json, field, &result);
     return result;
 }
 
@@ -137,8 +65,9 @@ ULONGLONG CreationTime(HANDLE process) {
 }
 
 bool Activity(const std::wstring& name) {
-    return name == L"userpromptsubmit" || name == L"pretooluse" || name == L"posttooluse" ||
-           name == L"posttoolusefailure" || name == L"posttoolbatch";
+    return name == L"userpromptsubmit" || name == L"quota_auto_resume_fired" ||
+           name == L"pretooluse" || name == L"posttooluse" || name == L"posttoolusefailure" ||
+           name == L"posttoolbatch";
 }
 
 }  // namespace
@@ -146,42 +75,50 @@ bool Activity(const std::wstring& name) {
 bool ParseClaudeEvent(std::string_view json, ClaudeEvent* event, std::wstring_view event_override) {
     if (event == nullptr || json.size() > 1024 * 1024) { return false; }
     std::size_t end = 0;
-    if (!SkipValue(json, &end)) { return false; }
-    Space(json, &end);
+    if (!SkipJsonValue(json, &end)) { return false; }
+    SkipJsonSpace(json, &end);
     if (end != json.size()) { return false; }
     ClaudeEvent parsed;
     parsed.name = Lower(event_override.empty() ? String(json, "hook_event_name") : std::wstring(event_override));
     parsed.session = String(json, "session_id");
+    parsed.prompt_id = String(json, "prompt_id");
     parsed.agent = String(json, "agent_id");
     parsed.task = String(json, "task_id");
     parsed.agent_type = SanitizeMessageField(String(json, "agent_type"), 60);
-    if (!SafeId(parsed.name) || !SafeId(parsed.session) || !SafeId(parsed.agent, true) || !SafeId(parsed.task, true)) {
+    if (!SafeId(parsed.name) || !SafeId(parsed.session) || !SafeId(parsed.prompt_id, true) ||
+        !SafeId(parsed.agent, true) || !SafeId(parsed.task, true)) {
         return false;
     }
     if (parsed.name == L"notification") {
-        if (String(json, "notification_type") != L"idle_prompt") { return false; }
-        parsed.name = L"idle";
+        const auto type = String(json, "notification_type");
+        if (type == L"idle_prompt") { parsed.name = L"idle"; }
+        else if (type == L"quota_auto_resume_fired") { parsed.name = type; }
+        else { return false; }
     }
     const auto background = Field(json, "background_tasks");
     if (!background.empty()) {
         if (background.front() != '[') { return false; }
         parsed.has_background_snapshot = true;
         std::size_t at = 1;
-        Space(background, &at);
+        SkipJsonSpace(background, &at);
         while (at < background.size() && background[at] != ']') {
             const std::size_t start = at;
-            if (background[at] != '{' || !SkipValue(background, &at)) { return false; }
+            if (background[at] != '{' || !SkipJsonValue(background, &at)) { return false; }
             const auto item = background.substr(start, at - start);
             ClaudeWorker worker{String(item, "id"), SanitizeMessageField(String(item, "type"), 60)};
             if (!SafeId(worker.id)) { return false; }
+            if (worker.type == L"subagent") {
+                const auto agent_type = SanitizeMessageField(String(item, "agent_type"), 60);
+                if (!agent_type.empty()) { worker.type = agent_type; }
+            }
             const auto status = Lower(String(item, "status"));
             if (status != L"completed" && status != L"failed" && status != L"cancelled" &&
                 status != L"canceled" && status != L"stopped") {
                 parsed.background.push_back(std::move(worker));
                 if (parsed.background.size() > kMaximumWorkers) { return false; }
             }
-            Space(background, &at);
-            if (at < background.size() && background[at] == ',') { ++at; Space(background, &at); }
+            SkipJsonSpace(background, &at);
+            if (at < background.size() && background[at] == ',') { ++at; SkipJsonSpace(background, &at); }
             else if (at >= background.size() || background[at] != ']') { return false; }
         }
     }
@@ -191,9 +128,11 @@ bool ParseClaudeEvent(std::string_view json, ClaudeEvent* event, std::wstring_vi
 
 std::wstring BuildClaudeEventMessage(const ClaudeEvent& event) {
     std::wostringstream out;
-    out << L"CLAUDE2\t" << event.name << L'\t' << event.session << L'\t' << event.agent << L'\t'
+    out << (event.prompt_id.empty() ? L"CLAUDE2\t" : L"CLAUDE3\t")
+        << event.name << L'\t' << event.session << L'\t' << event.agent << L'\t'
         << event.task << L'\t' << SanitizeMessageField(event.agent_type, 60) << L'\t' << event.owner.pid
         << L'\t' << event.owner.created << L'\t' << (event.has_background_snapshot ? 1 : 0);
+    if (!event.prompt_id.empty()) { out << L'\t' << event.prompt_id; }
     for (const auto& worker : event.background) {
         out << L'\t' << worker.id << L'\t' << SanitizeMessageField(worker.type, 60);
     }
@@ -201,9 +140,18 @@ std::wstring BuildClaudeEventMessage(const ClaudeEvent& event) {
 }
 
 bool ParseClaudeEventMessage(const std::vector<std::wstring>& fields, ClaudeEvent* event) {
-    if (event == nullptr || fields.size() < 9 || fields.size() > 9 + kMaximumWorkers * 2 ||
-        fields[0] != L"CLAUDE2" || (fields.size() - 9) % 2 != 0) { return false; }
+    if (event == nullptr || fields.empty() || (fields[0] != L"CLAUDE2" && fields[0] != L"CLAUDE3")) {
+        return false;
+    }
+    const bool has_prompt_id = fields[0] == L"CLAUDE3";
+    const std::size_t header = has_prompt_id ? 10 : 9;
+    if (fields.size() < header || fields.size() > header + kMaximumWorkers * 2 ||
+        (fields.size() - header) % 2 != 0) { return false; }
     ClaudeEvent parsed;
+    if (has_prompt_id) {
+        if (!SafeId(fields[9])) { return false; }
+        parsed.prompt_id = fields[9];
+    }
     parsed.name = fields[1]; parsed.session = fields[2]; parsed.agent = fields[3]; parsed.task = fields[4];
     parsed.agent_type = SanitizeMessageField(fields[5], 60);
     ULONGLONG pid = 0;
@@ -212,8 +160,8 @@ bool ParseClaudeEventMessage(const std::vector<std::wstring>& fields, ClaudeEven
         !Number(fields[7], &parsed.owner.created) || (fields[8] != L"0" && fields[8] != L"1")) { return false; }
     parsed.owner.pid = static_cast<DWORD>(pid);
     parsed.has_background_snapshot = fields[8] == L"1";
-    if (!parsed.has_background_snapshot && fields.size() != 9) { return false; }
-    for (std::size_t at = 9; at < fields.size(); at += 2) {
+    if (!parsed.has_background_snapshot && fields.size() != header) { return false; }
+    for (std::size_t at = header; at < fields.size(); at += 2) {
         if (!SafeId(fields[at])) { return false; }
         parsed.background.push_back({fields[at], SanitizeMessageField(fields[at + 1], 60)});
     }
@@ -264,29 +212,40 @@ OwnerStatus QueryClaudeOwner(ClaudeOwner owner) {
 bool ClaudeLifecycle::Apply(const ClaudeEvent& event, ULONGLONG now) {
     if (!SafeId(event.session)) { return false; }
     if (event.name == L"sessionend") { sessions_.erase(event.session); return true; }
-    const bool stop = event.name == L"stop" || event.name == L"stopfailure" || event.name == L"idle";
+    const bool stop = event.name == L"stop" || event.name == L"stopfailure" ||
+                      event.name == L"idle" || event.name == L"interrupt";
     const bool worker_stop = event.name == L"subagentstop" || event.name == L"teammateidle";
-    if (!Activity(event.name) && !stop && !worker_stop && event.name != L"subagentstart" &&
-        event.name != L"taskcompleted") { return false; }
+    const bool activity = Activity(event.name);
+    const bool worker_start = event.name == L"subagentstart" && !event.agent.empty();
+    if (!activity && !stop && !worker_stop && !worker_start && event.name != L"taskcompleted") { return false; }
     const bool passive = event.name == L"posttooluse" || event.name == L"posttoolusefailure" ||
                          event.name == L"posttoolbatch";
-    if (passive) {
-        const auto found = sessions_.find(event.session);
-        if (found == sessions_.end() || (event.agent.empty() ? !found->second.foreground :
-            !found->second.workers.contains(event.agent))) { return false; }
-    }
+    const auto found = sessions_.find(event.session);
+    if (passive && (found == sessions_.end() || (event.agent.empty() ? !found->second.foreground :
+        !found->second.workers.contains(event.agent)))) { return false; }
+    // Interrupt may finish after the next UserPromptSubmit. When both sides
+    // carry a prompt ID, a late terminal event must not undo a newer turn.
+    const bool other_prompt = found != sessions_.end() && !event.prompt_id.empty() &&
+        !found->second.foreground_prompt_id.empty() && event.prompt_id != found->second.foreground_prompt_id;
+    if (other_prompt && (stop || passive) && event.agent.empty()) { return false; }
     // A planning TaskCreate entry is not executing work. No independent latch.
     auto& session = sessions_[event.session];
-    session.last_event = now;
-    if (event.owner.pid != 0 && event.owner.created != 0) { session.owner = event.owner; }
-    if (Activity(event.name)) {
-        if (event.agent.empty()) { session.foreground = true; }
-        else { session.workers[event.agent] = {event.agent, event.agent_type}; }
-    } else if (event.name == L"subagentstart" && !event.agent.empty()) {
-        session.workers[event.agent] = {event.agent, event.agent_type};
+    if (activity || worker_start) {
+        if (event.agent.empty()) {
+            if (!session.foreground || event.name == L"userpromptsubmit" || !event.prompt_id.empty()) {
+                session.foreground_prompt_id = event.prompt_id;
+            }
+            session.foreground = true;
+        } else {
+            auto& worker = session.workers[event.agent];
+            worker.id = event.agent;
+            if (!event.agent_type.empty()) { worker.type = event.agent_type; }
+        }
     } else if (stop) {
-        if (event.agent.empty()) { session.foreground = false; }
-        else { session.workers.erase(event.agent); }
+        if (event.agent.empty()) {
+            session.foreground = false;
+            session.foreground_prompt_id.clear();
+        } else { session.workers.erase(event.agent); }
     } else if (worker_stop) {
         session.workers.erase(event.agent);
     } else if (event.name == L"taskcompleted") {
@@ -294,13 +253,23 @@ bool ClaudeLifecycle::Apply(const ClaudeEvent& event, ULONGLONG now) {
     }
     // Stop/SubagentStop snapshots describe the parent's in-flight work. Replace
     // the old set rather than adding a second aggregate 30-minute parent lease.
-    if (event.has_background_snapshot && (stop || worker_stop || event.name == L"taskcompleted")) {
+    // A late child completion can still retire its own ID, but its snapshot
+    // must not overwrite a newer prompt's worker set.
+    const bool snapshot = event.has_background_snapshot && !other_prompt &&
+        (event.name == L"stop" || event.name == L"subagentstop" || event.name == L"taskcompleted");
+    if (snapshot) {
         session.workers.clear();
         for (const auto& worker : event.background) {
             if ((worker_stop && worker.id == event.agent) ||
                 (event.name == L"taskcompleted" && worker.id == event.task)) { continue; }
             session.workers[worker.id] = worker;
         }
+    }
+    // A terminal event with no new work (e.g. an unrelated to-do closing)
+    // must not reset the fallback deadline or change the owner of live work.
+    if (activity || worker_start || (snapshot && !session.workers.empty())) {
+        session.last_event = now;
+        if (event.owner.pid != 0 && event.owner.created != 0) { session.owner = event.owner; }
     }
     if (!session.foreground && session.workers.empty()) { sessions_.erase(event.session); }
     return true;

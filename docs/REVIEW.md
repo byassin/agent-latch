@@ -1,4 +1,28 @@
-# Source review and improvements — 2026-11-06
+# Source review and improvements
+
+## 2026-12-20 · 0.7.0
+
+This pass reviewed detection, release timing, Windows power requests, startup, settings, installer ownership, CLI validation, status reports and the native interface. These changes ship together with the new History and Health tabs and per-agent release controls.
+
+| Finding | Change and evidence |
+|---|---|
+| The old composer signature missed the installed unified ChatGPT app. | A read-only probe using the revised detector observed idle → responding → idle twice on OpenAI.Codex 26.1215.5372.0. Unlabelled responses are deduplicated against Codex work. A response in an unexposed window can still be missed. |
+| Interruptions and out-of-order events could leave stale work or release newer work. | Updated [Claude Code](https://code.claude.com/docs/en/hooks#interrupt) and [Codex](https://learn.chatgpt.com/docs/hooks) lifecycle handling. Regression tests cover interrupted prompts, overlapping workers and session cleanup. Keep independent Claude workers until their own end signal or cleanup. |
+| A Windows request can disappear on [explicit sleep](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-powersetrequest#remarks). | Rebuild the request on resume using still-valid work. Injected failures and repeated resets exercise the recovery path. This cannot block shutdown, user-initiated sleep or all battery policies. |
+| Release timing and display errors were unclear. | Show seconds for pending releases and only show an overall countdown when all remaining reasons are expiring. Distinguish screen protection failures from system protection. |
+| Saving a mode or removing an installation could touch unrelated state. | Save the changed mode independently, keep explicit leases intact, and preserve unrelated startup entries and files during portable removal. Reject invalid TTLs instead of creating indefinite leases. |
+
+**Local validation:** Windows x64 Release build and repeated native self-tests, 300 off-screen render cases per full five-tab pass, light/dark screenshot inspection, CLI and status-report checks, integration installation under Windows PowerShell 5.1 and PowerShell 7, portable installation, and isolated Windows setup/install/uninstall. Production upgrade testing is a separate release step.
+
+**Remaining limits:** The installed Claude desktop build was 19.39161.1 with bundled Claude Code 2.1.352. The installed monitor reported Claude hooks seen, but not Codex hooks. This is not a live end-to-end test of every background worker, an independent regular ChatGPT chat, or the consumer Claude chat UI. New hook events require an integration update and any provider-required approval. Hosted process tests, ARM64 and overnight sleep/wake testing remain separate checks.
+
+### Follow-up features implemented in 0.7.0
+
+1. **Overnight sleep history:** Windows System events and AgentLatch diagnostic transitions in one 24-hour snapshot. Sleep details describe the prior recorded request without claiming causality.
+2. **Integration check:** a read-only configuration test and in-memory signal times, with suggestions for repair. Provider trust is not inferred from a file.
+3. **Per-agent release delay:** independent detector and hook defaults until a user selects an explicit override for a provider. Existing manual timers and restart grace remain independent.
+
+## 2026-11-06 · Published versions
 
 Review for **0.6.0 and 0.6.1**. Local validation uses isolated test targets; production installation is a separate release step. Current hosted results are recorded on [CI](https://github.com/byassin/agent-latch/actions/workflows/ci.yml), the [release workflow](https://github.com/byassin/agent-latch/actions/workflows/release.yml) and linked [pull requests](https://github.com/byassin/agent-latch/pulls). Release evidence is available separately for [0.6.0](https://github.com/byassin/agent-latch/releases/tag/v0.6.0) and [0.6.1](https://github.com/byassin/agent-latch/releases/tag/v0.6.1).
 
