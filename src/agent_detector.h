@@ -57,7 +57,8 @@ public:
     };
 
     std::vector<DetectionResult> Scan(ULONGLONG now, const Settings& settings);
-    OpenAIActivitySnapshot ComposerSnapshot() const { return openai_probe_.Snapshot(); }
+    OpenAIActivitySnapshot ComposerSnapshot() const { return openai_probe_.Snapshot().codex; }
+    OpenAIActivitySnapshot ChatGPTSnapshot() const { return openai_probe_.Snapshot().chatgpt; }
 
 private:
     friend bool RunAgentDetectorSelfTests();
@@ -71,9 +72,11 @@ private:
     unsigned int ScanCodexSessionDirectory(ULONGLONG now, ULONGLONG desktop_creation_time,
                                           const std::wstring& directory);
     void ApplyProviderDelay(DetectionResult& result, ULONGLONG now, const Settings& settings);
+    void ApplyComposerActivity(DetectionResult& result, const OpenAIComposerSet& sample,
+                               unsigned int active_codex_tasks, ULONGLONG now, const Settings& settings);
 
     bool initialized_{false};
-    bool tracked_openai_tasks_{false};
+    bool tracked_codex_tasks_{false};
     std::unordered_map<DWORD, ProcessMetric> previous_metrics_;
     std::unordered_map<int, ULONGLONG> last_activity_;
     std::unordered_map<std::wstring, CodexSessionMetric> codex_sessions_;

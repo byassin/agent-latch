@@ -17,10 +17,10 @@ function Invoke-Control([string]$arguments) {
     $command.Refresh()
     if ($command.ExitCode -ne 0) { throw "Command failed: $arguments ($($command.ExitCode))" }
 }
-function Send-Hook([hashtable]$payload) {
+function Send-Hook([hashtable]$payload, [string]$provider = 'claude') {
     $info = [System.Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $AgentLatchPath
-    $info.Arguments = '--hook claude'
+    $info.Arguments = '--hook ' + $provider
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $true
@@ -31,7 +31,7 @@ function Send-Hook([hashtable]$payload) {
     $hook.StandardInput.Close()
     if (-not $hook.WaitForExit(10000)) { throw 'Hook exceeded its execution deadline.' }
     if ($hook.ExitCode -ne 0 -or $hook.StandardOutput.ReadToEnd().Trim() -ne '{}') {
-        throw "Claude hook failed: $($hook.StandardError.ReadToEnd())"
+        throw "$provider hook failed: $($hook.StandardError.ReadToEnd())"
     }
     $hook.Dispose()
 }
@@ -45,15 +45,17 @@ function Assert-Idle {
         }
         Start-Sleep -Milliseconds 300
     } while ([DateTime]::UtcNow -lt $deadline)
-    throw 'Completed Claude session did not release its final latch within settling grace.'
+    throw 'Completed session did not release its final latch within settling grace.'
 }
 try {
     New-Item -Path $settingsPath -Force | Out-Null
     $created = $true
-    foreach ($name in @('Notifications', 'ModeCodex', 'ModeCursor', 'ModeOpenCode', 'ModeGemini')) {
+    foreach ($name in @('Notifications', 'ModeCursor', 'ModeOpenCode', 'ModeGemini')) {
         New-ItemProperty -LiteralPath $settingsPath -Name $name -Value 0 -PropertyType DWord | Out-Null
     }
     New-ItemProperty -LiteralPath $settingsPath -Name ModeClaude -Value 1 -PropertyType DWord | Out-Null
+    New-ItemProperty -LiteralPath $settingsPath -Name ModeCodex -Value 1 -PropertyType DWord | Out-Null
+    New-ItemProperty -LiteralPath $settingsPath -Name ModeChatGPT -Value 1 -PropertyType DWord | Out-Null
     New-ItemProperty -LiteralPath $settingsPath -Name IntegrationExpectedClaude -Value 1 -PropertyType DWord | Out-Null
     Start-Process -FilePath $AgentLatchPath -ArgumentList '--background' -WindowStyle Hidden
     Invoke-Control ('--export-ui-screenshots "' + (Join-Path $env:RUNNER_TEMP 'AgentLatchClaudeProcessRenders') + '"')
@@ -89,6 +91,21 @@ try {
     Send-Hook @{hook_event_name='Interrupt';session_id='ci-interrupt';prompt_id='next'}
     Assert-Idle
     Write-Host 'Background-app Claude hook tests passed: stdin/stdout, IPC, workers, snapshots, session cleanup, idle, planning, late events and final power release.'
+    Send-Hook @{hook_event_name='UserPromptSubmit';session_id='ci-codex';turn_id='parent'} codex
+    Send-Hook @{hook_event_name='SubagentStart';session_id='ci-codex';agent_id='worker'} codex
+    Send-Hook @{hook_event_name='Stop';session_id='ci-codex';turn_id='parent'} codex
+    $reportPath = Join-Path $env:RUNNER_TEMP ('codex-' + [guid]::NewGuid().ToString('N') + '.json')
+    Invoke-Control ('--export-status "' + $reportPath + '"')
+    $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+    $codex = $report.providers | Where-Object key -eq 'codex'
+    $chat = $report.providers | Where-Object key -eq 'chatgpt'
+    if ($codex.instances -ne 1 -or $codex.grace_sources -ne 0 -or -not $codex.hook_activity_this_run -or
+        -not $report.idle_sleep_request_confirmed -or $chat.sources -ne 0) {
+        throw 'Expected only a Codex worker to remain protected after foreground Stop.'
+    }
+    Send-Hook @{hook_event_name='SubagentStop';session_id='ci-codex';agent_id='worker'} codex
+    Assert-Idle
+    Write-Host 'Codex hook IPC verified: independent ChatGPT row, background worker and final power release.'
 } finally {
     if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 25 | Write-Host }
     $copies = @(Get-CimInstance Win32_Process -Filter "Name='AgentLatch.exe'" | Where-Object { $_.ExecutablePath -eq $AgentLatchPath })

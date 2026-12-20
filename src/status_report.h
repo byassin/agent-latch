@@ -13,6 +13,7 @@ struct StatusReportState {
     bool display_request_set{false};
     ULONGLONG captured_utc_ms{0};
     OpenAIActivitySnapshot composer;
+    OpenAIActivitySnapshot chatgpt_composer;
 };
 
 // Deliberately excludes user labels, IDs, paths, prompts, logs and transcripts.

@@ -1,10 +1,12 @@
 #include "integration_health.h"
 
+#include "codex_trust.h"
 #include "hook_bridge.h"
 #include "json_metadata.h"
 #include "win_util.h"
 
 #include <algorithm>
+#include <charconv>
 #include <span>
 #include <string_view>
 
@@ -81,39 +83,54 @@ std::wstring ManagedCommand(Provider provider, const std::wstring& path, Event e
     if (provider == Provider::GeminiCli) {
         return quoted + L" --hook antigravity --event " + Utf8ToWide(event);
     }
-    constexpr auto plain_chars = L"\\abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
-    const bool plain = path.size() > 2 && path[1] == L':' &&
-        path.find_first_not_of(plain_chars, 2) == std::wstring::npos;
-    return (plain ? path : L"cmd.exe /d /c call " + quoted) + L" --hook codex";
+    return path;
 }
 
-bool MatchesEvent(std::string_view definitions, Provider provider, const std::wstring& path, Event event) {
+bool MatchesEvent(std::string_view definitions, Provider provider, const std::wstring& path, Event event,
+                  bool* disabled = nullptr) {
     const auto expected = ManagedCommand(provider, path, event);
     const auto path_end = expected.find(path) + path.size();
     unsigned int matches = 0;
-    auto handler = [&](std::string_view entry) {
+    auto handler = [&](std::string_view entry, bool group_disabled) {
         const auto type = Field(entry, "type");
         if (type != R"("command")" && !(provider == Provider::Cursor && type.empty())) { return; }
-        if (Field(entry, "enabled") == "false" || !Field(entry, "if").empty()) { return; }
+        if (!Field(entry, "if").empty()) { return; }
         std::wstring command;
         // Windows executable names are case-insensitive. AgentLatch option
         // names are not, so compare everything after the path literally.
-        if (ExtractJsonString(entry, "command", &command) && command.size() == expected.size() &&
-            command.compare(path_end, std::wstring::npos, expected, path_end) == 0 &&
-            CompareStringOrdinal(command.data(), static_cast<int>(path_end), expected.data(),
-                                 static_cast<int>(path_end), TRUE) == CSTR_EQUAL &&
-            MatchesArgs(Field(entry, "args"), provider == Provider::ClaudeCode)) {
-            ++matches;
+        if (!ExtractJsonString(entry, "command", &command) ||
+            !MatchesArgs(Field(entry, "args"), provider == Provider::ClaudeCode)) { return; }
+        if (provider == Provider::Codex) {
+            if (!IsAgentLatchCodexCommand(command, path)) { return; }
+            const auto timeout = Field(entry, "timeout");
+            if (!timeout.empty()) {
+                unsigned int seconds{};
+                const auto end = timeout.data() + timeout.size();
+                const auto read = std::from_chars(timeout.data(), end, seconds);
+                if (read.ec != std::errc{} || read.ptr != end || !seconds ||
+                    ((event == "Interrupt" || event == "SessionEnd") && seconds > 3)) { return; }
+            }
+        } else if (command.size() != expected.size() ||
+                   command.compare(path_end, std::wstring::npos, expected, path_end) != 0 ||
+                   CompareStringOrdinal(command.data(), static_cast<int>(path_end), expected.data(),
+                                        static_cast<int>(path_end), TRUE) != CSTR_EQUAL) {
+            return;
         }
+        if (group_disabled || Field(entry, "enabled") == "false") {
+            if (disabled) { *disabled = true; }
+            return;
+        }
+        ++matches;
     };
     VisitArray(Field(definitions, event), [&](std::string_view group) {
         if (provider == Provider::ClaudeCode || provider == Provider::Codex) {
             const auto matcher = Field(group, "matcher");
             if ((!matcher.empty() && matcher != R"("")" && matcher != R"("*")") ||
-                Field(group, "enabled") == "false") { return; }
-            VisitArray(Field(group, "hooks"), handler);
+                !Field(group, "if").empty()) { return; }
+            const bool inactive = Field(group, "enabled") == "false";
+            VisitArray(Field(group, "hooks"), [&](auto item) { handler(item, inactive); });
         } else {
-            handler(group);
+            handler(group, false);
         }
     });
     return matches == 1;
@@ -146,15 +163,17 @@ IntegrationHealth Inspect(const Source& source, std::string_view json, const std
     }
     const auto total = source.events.size();
     std::size_t matched = 0;
+    bool disabled = false;
     for (const auto event : source.events) {
-        if (MatchesEvent(hooks, provider, executable, event)) { ++matched; }
+        if (MatchesEvent(hooks, provider, executable, event, &disabled)) { ++matched; }
     }
     const auto coverage = std::to_wstring(matched) + L"/" + std::to_wstring(total);
     if (matched != total) {
+        if (disabled) { return {provider, L"Disabled", L"One or more AgentLatch hooks are disabled in user settings."}; }
         return {provider, L"Incomplete", coverage + L" hooks match this app. Check paths or repair from the tray."};
     }
     return {provider, L"Configured", coverage + (provider == Provider::Codex
-        ? L" hooks match. Review trust with /hooks in the Codex CLI."
+        ? L" hooks match. Choose Run check to inspect Codex approval."
         : L" hooks match. Run a task to verify delivery.")};
 }
 
@@ -220,23 +239,49 @@ IntegrationHealth CheckFile(const Source& source, const std::wstring& profile, c
 
 }  // namespace
 
-IntegrationChecks CheckIntegrationHealth() {
+IntegrationChecks CheckIntegrationHealth(bool query_codex_trust) {
     const auto profile = EnvironmentPath(L"USERPROFILE");
     const auto executable = GetExecutablePath();
-    return {CheckFile(kSources[0], profile, executable), CheckFile(kSources[1], profile, executable),
+    auto codex = CheckFile(kSources[0], profile, executable);
+    if (query_codex_trust && codex.status == L"Configured") {
+        const auto file = JoinPath(JoinPath(profile, kSources[0].directory), kSources[0].file);
+        switch (QueryCodexTrust(file, executable, kCodex)) {
+            case CodexTrust::NeedsApproval:
+                codex.status = L"Awaiting approval";
+                codex.detail = L"Review AgentLatch in Settings > Hooks or use /hooks in the Codex CLI.";
+                break;
+            case CodexTrust::Disabled:
+                codex.status = L"Disabled";
+                codex.detail = L"Codex reports disabled hooks. Review Settings > Hooks.";
+                break;
+            case CodexTrust::Trusted:
+                codex.status = L"Trusted";
+                codex.detail = L"Codex trusts all 9 hooks. Run a task to verify delivery.";
+                break;
+            case CodexTrust::Unknown:
+                codex.detail = L"Trust unavailable. Open the desktop app and run the check again.";
+                break;
+        }
+    }
+    return {codex, CheckFile(kSources[1], profile, executable),
             CheckFile(kSources[2], profile, executable),
             IntegrationHealth{Provider::OpenCode, L"Built-in",
                               L"No hooks needed. Run opencode.exe to check process activity."},
-            CheckFile(kSources[3], profile, executable)};
+            CheckFile(kSources[3], profile, executable),
+            IntegrationHealth{Provider::ChatGPT, L"Built-in",
+                              L"No hooks needed. Check for a signal during a regular desktop chat."}};
 }
 
 bool RunIntegrationHealthTests() {
+    if (!RunCodexTrustTests()) { return false; }
     const std::wstring path = LR"(C:\My Apps\AgentLatch.exe)";
     const auto& codex = kSources[0];
     const auto& claude = kSources[1];
     const auto& cursor = kSources[2];
     const auto& antigravity = kSources[3];
     if (Inspect(codex, "{}", path).status != L"Missing" ||
+        Inspect(codex, R"({"hooks":{"Stop":[{"enabled":false,"hooks":[{"type":"command","command":"C:\\App\\AgentLatch.exe --hook codex"}]}]}})",
+                LR"(C:\App\AgentLatch.exe)").status != L"Disabled" ||
         Inspect(claude, R"({"disableAllHooks":true})", path).status != L"Disabled" ||
         Inspect(cursor, R"({"hooks":{}})", path).status != L"Check file" ||
         Inspect(antigravity, R"({"agent-latch":{"enabled":false}})", path).status != L"Disabled" ||
@@ -276,6 +321,8 @@ bool RunIntegrationHealthTests() {
             partial.detail.find(L"Old App") != std::wstring::npos) { return false; }
     }
     return !MatchesArgs(R"(["--hook","claude","more"])", true) &&
+           !MatchesEvent(R"({"Interrupt":[{"hooks":[{"type":"command","command":"C:\\App\\AgentLatch.exe --hook codex","timeout":4}]}]})",
+                         Provider::Codex, L"C:\\App\\AgentLatch.exe", "Interrupt") &&
            !MatchesArgs(R"(["--hook","codex"])", true) &&
            !MatchesEvent(R"({"stop":[{"command":"\"C:\\My Apps\\AgentLatch.exe\" --HOOK cursor"}]})",
                          Provider::Cursor, path, "stop") &&

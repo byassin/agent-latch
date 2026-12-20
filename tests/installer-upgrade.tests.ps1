@@ -98,11 +98,15 @@ try {
     foreach ($name in @('ModeCodex', 'ModeClaude', 'ModeCursor', 'ModeOpenCode', 'ModeGemini', 'Notifications', 'KeepDisplayOn')) {
         New-ItemProperty -LiteralPath $settingsPath -Name $name -Value 0 -PropertyType DWord -Force | Out-Null
     }
+    # An old combined Codex / ChatGPT profile has no ChatGPT-specific values.
+    New-ItemProperty -LiteralPath $settingsPath -Name ActivityGraceSecondsCodex -Value 95 -PropertyType DWord -Force | Out-Null
     New-ItemProperty -LiteralPath $settingsPath -Name Appearance -Value 2 -PropertyType DWord -Force | Out-Null
     Invoke-Control '--keep-awake --indefinite'
     $oldMain = Wait-Main
     if ((Read-Manual) -ne 1) { throw 'Could not prepare the test manual override.' }
-    $before = Get-ItemProperty -LiteralPath $settingsPath | Select-Object ModeCodex, ModeClaude, ModeCursor, ModeOpenCode, ModeGemini, Notifications, KeepDisplayOn, Appearance | ConvertTo-Json -Compress
+    $preferences = @('ModeCodex', 'ModeChatGPT', 'ActivityGraceSecondsCodex', 'ActivityGraceSecondsChatGPT',
+        'ModeClaude', 'ModeCursor', 'ModeOpenCode', 'ModeGemini', 'Notifications', 'KeepDisplayOn', 'Appearance')
+    $before = Get-ItemProperty -LiteralPath $settingsPath | Select-Object -Property $preferences | ConvertTo-Json -Compress
     $upgradeLog = Invoke-Setup 'running-silent-upgrade' $installDirectory
     $newMain = Wait-Main
     if ($newMain -eq $oldMain) { throw 'Upgrade did not replace the original process.' }
@@ -115,7 +119,11 @@ try {
     if (-not $resumedStatus.manual.active -or -not $resumedStatus.power.system_request_set) {
         throw 'Silent upgrade resumed monitoring without restoring the active manual sleep-protection request.'
     }
-    $after = Get-ItemProperty -LiteralPath $settingsPath | Select-Object ModeCodex, ModeClaude, ModeCursor, ModeOpenCode, ModeGemini, Notifications, KeepDisplayOn, Appearance | ConvertTo-Json -Compress
+    $chat = @($resumedStatus.providers | Where-Object key -eq 'chatgpt')
+    if ($chat.Count -ne 1 -or $chat[0].mode -ne 'off' -or $chat[0].release_delay_seconds -ne 95) {
+        throw 'Silent upgrade did not preserve the combined Codex / ChatGPT opt-out and delay.'
+    }
+    $after = Get-ItemProperty -LiteralPath $settingsPath | Select-Object -Property $preferences | ConvertTo-Json -Compress
     if ($before -ne $after) { throw 'Silent upgrade changed ordinary preferences.' }
     if (-not (Select-String -LiteralPath $upgradeLog -SimpleMatch 'Resumed AgentLatch in background after a successful silent upgrade.')) {
         throw 'The successful silent-upgrade resume branch was not exercised.'

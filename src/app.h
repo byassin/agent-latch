@@ -60,7 +60,7 @@ private:
     void SyncManualLatch();
     DashboardState DashboardSnapshot() const;
     void ChangeProviderMode(Provider provider, DetectionMode mode);
-    void RefreshDiagnostics(DashboardPage page);
+    void RefreshDiagnostics(DashboardPage page, bool query_trust = false);
     void CollectDiagnostics();
     void NoteSignal(Provider provider, const wchar_t* source);
 
@@ -98,7 +98,7 @@ private:
     AgentRestartGrace restart_grace_;
     ClaudeLifecycle claude_lifecycle_;
     ManualKeepAwake manual_;
-    std::array<ProviderSignals, 5> signals_{};
+    std::array<ProviderSignals, 6> signals_{};
     template<typename T> struct SnapshotWorker {
         std::shared_ptr<const T> result;
         std::atomic_bool complete{false};

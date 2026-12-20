@@ -1,8 +1,8 @@
 # Interface guide
 
-This guide describes **AgentLatch 0.7.0**. See the [manual/activity walkthrough](UI-UPDATE.md) and [review notes](REVIEW.md).
+This guide describes **AgentLatch 0.7.1**. See the [manual/activity walkthrough](UI-UPDATE.md) and [review notes](REVIEW.md).
 
-AgentLatch uses Windows common controls: standard tabs, buttons, dropdowns, checkboxes, an activity table and a status bar. It remains a small Win32 tray utility, without a web runtime or an added UI framework. The images below render 0.7.0 controls off-screen with illustrative test activity.
+AgentLatch uses Windows common controls: standard tabs, buttons, dropdowns, checkboxes, an activity table and a status bar. It remains a small Win32 tray utility, without a web runtime or an added UI framework. The images below render 0.7.1 controls off-screen with illustrative test activity.
 
 Windows owns the title bar, app icon, minimize/maximize/close buttons, system menu, resize border and window snapping. There is no custom caption button row and no duplicate in-content app-name header or More button. The version remains in the native caption and status bar. The tray right-click menu is the single command hub; closing hides the window without stopping monitoring. Light mode uses Windows visual styles. Dark mode retains native HWND input/accessibility and paints dark surfaces using public Win32 APIs; no private dark-mode ordinals are loaded. Windows high contrast takes priority over app appearance.
 
@@ -26,6 +26,8 @@ CPU/I/O fallback evidence shows **Process activity**, not a verified task count.
 
 ## Agents
 
+Codex and regular ChatGPT now have separate rows. ChatGPT initially follows the former Codex settings when upgrading. Use **Tasks only** for independent work detection: **While open** can see the same desktop app twice.
+
 Each provider has an explicit dropdown:
 
 | Selection | Behavior |
@@ -42,7 +44,7 @@ These map to `Tasks`, `Open`, and `Off` internally. A protected provider disappe
 
 ## Health
 
-Opening Health or pressing **Run check** checks the local configuration without executing hooks or acquiring a latch. Each provider shows configuration, guidance and recent local clock times since this monitor started. Hook means a lifecycle message arrived. Task, Process and Open are detection observations, not provider approval. Off hides the signal time. Configured cannot prove trust or future delivery; restart the agent session after repair. A missing hook file for an unused app needs no action.
+Opening Health checks local configuration in the background. **Run check** refreshes it and, when possible, asks the bundled Codex runtime about approval. **Configured** means matching commands; **Trusted** means Codex approves them. For **Awaiting approval**, review **Settings → Hooks** in Codex. **Verified working** requires a work hook this run, or observed work for built-in tracking. It does not guarantee delivery of every event. **Open** shows presence only. [Diagnose an integration](INTEGRATIONS.md#check-an-integration).
 
 ![Health](../assets/health.png)
 
@@ -75,7 +77,7 @@ On **Settings**, **Save status report…** exports a local JSON snapshot with ag
 
 Use Tab/Shift+Tab between interactive controls, Ctrl+Tab/Ctrl+Shift+Tab between pages, arrow keys on tabs/dropdowns, Space for checkboxes, and Enter/Space for focused buttons. The read-only activity list is skipped by Tab; use its mouse wheel or scrollbar. Closing the main window keeps monitoring in the tray; right-click the tray icon and choose **Exit** to end the process/power request, while preserving a manual choice only for later launch within the same Windows session.
 
-The preferred client is 680 × 520 logical pixels, with a 600 × 460 minimum. Resize or maximize it using the native Windows frame. The activity list gains a normal vertical scrollbar when needed; the whole window does not become a scrolling page. Keyboard focus and hover/press/disabled states remain visible on interactive controls in both themes.
+The preferred client is 680 × 556 logical pixels, with a 600 × 500 minimum. Resize or maximize it using the native Windows frame. The activity list gains a normal vertical scrollbar when needed; the whole window does not become a scrolling page. Keyboard focus and hover/press/disabled states remain visible on interactive controls in both themes.
 
 ## Capture provenance and validation
 

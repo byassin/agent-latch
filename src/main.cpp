@@ -181,9 +181,10 @@ bool RunOpenAIUiActivityContractTests() {
     OpenAIComposerClassifier unified;
     const auto response = unified.Observe({L"Stop", unified_style, L"Example", true, false}, 1000);
     if (response.state != OpenAIResponseState::Responding || response.surface != OpenAISurface::Unified ||
-        MergeOpenAIActivity(0, response, 1100, 4000).detail != L"OpenAI is responding" ||
-        MergeOpenAIActivity(2, response, 1100, 4000).active_instances != 2 ||
-        MergeOpenAIActivity(0, response, 5001, 4000).active_instances != 0 ||
+        CodexActivity(0, response, 1100, 4000).detail != L"OpenAI is responding" ||
+        CodexActivity(2, response, 1100, 4000).active_instances != 2 ||
+        CodexActivity(0, response, 5001, 4000).active_instances != 0 ||
+        ChatGPTActivity(response, 1100, 4000).active_instances != 0 ||
         unified.Observe({L"Send", unified_style, L"Example", false, false}, 1100).state != OpenAIResponseState::Inactive ||
         unified.Observe({L"Stop", unified_style, L"", true, false}, 1200).state != OpenAIResponseState::Unknown ||
         unified.Observe({L"Other", unified_style, L"Example", true, false}, 1300).state != OpenAIResponseState::Unknown ||
@@ -193,6 +194,22 @@ bool RunOpenAIUiActivityContractTests() {
     }
     const std::wstring composer_class =
         L"inline-flex size-token-button-composer rounded-full bg-primary-solid";
+    const std::wstring neutral_style =
+        L"size-token-button-composer rounded-full bg-neutral-solid text-neutral-solid";
+    const auto chat_editor = OpenAIEditorSurface(L"Ask ChatGPT");
+    const auto code_editor = OpenAIEditorSurface(L"Work with Codex");
+    const auto titled_chat = unified.Observe({L"Stop", neutral_style, L"Other", true, false, chat_editor}, 9000);
+    const auto titled_code = unified.Observe({L"Stop", neutral_style, L"ChatGPT", true, false, code_editor}, 9000);
+    if (titled_chat.surface != OpenAISurface::ChatGPT || titled_code.surface != OpenAISurface::Codex ||
+        titled_chat.state != OpenAIResponseState::Responding || titled_code.state != OpenAIResponseState::Responding ||
+        OpenAIEditorSurface(L"Work with ChatGPT") != OpenAISurface::ChatGPT ||
+        OpenAIEditorSurface(L"Ask Codex to do anything") != OpenAISurface::Codex ||
+        OpenAIEditorSurface(L"Do anything") != OpenAISurface::Unknown ||
+        OpenAIEditorSurface(L"Not ChatGPT") != OpenAISurface::Unknown ||
+        IsOpenAIComposerClass(L"size-token-button-composer bg-neutral-solid") ||
+        IsOpenAIComposerClass(L"size-token-button-composer bg-neutral-solid text-neutral-solid-extra")) {
+        return false;
+    }
     if (!IsOpenAIComposerClass(composer_class) ||
         IsOpenAIComposerClass(L"size-token-button-composer-ish bg-primary-solid") ||
         IsOpenAIComposerClass(L"size-token-button-composer bg-primary-solid-ish")) {
@@ -271,44 +288,30 @@ bool RunOpenAIUiActivityContractTests() {
 
     const OpenAIActivitySnapshot chat_response{
         OpenAIResponseState::Responding, OpenAISurface::ChatGPT, 9000};
-    const OpenAIMergedActivity fresh_chat =
-        MergeOpenAIActivity(0, chat_response, 10000, 4000);
-    const OpenAIMergedActivity codex_fallback = MergeOpenAIActivity(
-        0,
-        OpenAIActivitySnapshot{OpenAIResponseState::Responding, OpenAISurface::Codex, 9000},
-        10000,
-        4000);
-    const OpenAIMergedActivity one_codex_and_chat =
-        MergeOpenAIActivity(1, chat_response, 10000, 4000);
-    const OpenAIMergedActivity two_codex_and_chat =
-        MergeOpenAIActivity(2, chat_response, 10000, 4000);
-    const OpenAIMergedActivity one_codex_and_codex_response = MergeOpenAIActivity(
-        1,
-        OpenAIActivitySnapshot{OpenAIResponseState::Responding, OpenAISurface::Codex, 9000},
-        10000,
-        4000);
-    if (fresh_chat.active_instances != 1 || fresh_chat.detail != L"ChatGPT is responding" ||
-        codex_fallback.active_instances != 1 || codex_fallback.detail != L"Codex is responding" ||
-        one_codex_and_chat.active_instances != 2 ||
-        one_codex_and_chat.detail != L"1 Codex task + ChatGPT response" ||
-        two_codex_and_chat.active_instances != 3 ||
-        two_codex_and_chat.detail != L"2 Codex tasks + ChatGPT response" ||
-        one_codex_and_codex_response.active_instances != 1 ||
-        one_codex_and_codex_response.detail != L"1 Codex task is running") {
+    // A scan collects every pane, even if the first is already responding.
+    OpenAIComposerSet sample;
+    for (auto candidate : {response, titled_code, titled_chat, chat_send, chat_response, response}) {
+        sample.Add(candidate);
+    }
+    if (ChatGPTActivity(chat_response, 10000, 4000).detail != L"ChatGPT is responding" ||
+        ChatGPTActivity(sample.chatgpt, 10000, 4000).active_instances != 2 ||
+        CodexActivity(0, sample.codex, 10000, 4000).detail != L"Codex is responding" ||
+        CodexActivity(2, sample.codex, 10000, 4000).active_instances != 2 ||
+        CodexActivity(1, sample.codex, 10000, 4000).detail != L"1 Codex task is running" ||
+        CodexActivity(0, sample.chatgpt, 10000, 4000).active_instances != 0 ||
+        ChatGPTActivity(sample.codex, 10000, 4000).active_instances != 0) {
         return false;
     }
 
-    const OpenAIMergedActivity inactive = MergeOpenAIActivity(
-        0,
+    const OpenAIMergedActivity inactive = ChatGPTActivity(
         OpenAIActivitySnapshot{OpenAIResponseState::Inactive, OpenAISurface::ChatGPT, 9000},
         10000,
         4000);
     const OpenAIMergedActivity stale =
-        MergeOpenAIActivity(0, chat_response, 13001, 4000);
+        ChatGPTActivity(chat_response, 13001, 4000);
     const OpenAIMergedActivity future =
-        MergeOpenAIActivity(0, chat_response, 8999, 4000);
-    const OpenAIMergedActivity unknown_surface = MergeOpenAIActivity(
-        0,
+        ChatGPTActivity(chat_response, 8999, 4000);
+    const OpenAIMergedActivity unknown_surface = ChatGPTActivity(
         OpenAIActivitySnapshot{OpenAIResponseState::Responding, OpenAISurface::Unknown, 9000},
         10000,
         4000);
@@ -325,16 +328,15 @@ bool RunOpenAIUiActivityContractTests() {
         return false;
     }
     OpenAIUnifiedActivityProbe probe;
-    const OpenAIActivitySnapshot initial_snapshot = probe.Snapshot();
-    if (initial_snapshot.state != OpenAIResponseState::Unknown ||
-        initial_snapshot.surface != OpenAISurface::Unknown ||
-        initial_snapshot.observed_at != 0) {
+    const auto initial_snapshot = probe.Snapshot();
+    if (initial_snapshot.codex.state != OpenAIResponseState::Unknown ||
+        initial_snapshot.chatgpt.state != OpenAIResponseState::Unknown ||
+        initial_snapshot.codex.observed_at != 0 || initial_snapshot.chatgpt.observed_at != 0) {
         return false;
     }
-    probe.SetTargets(std::vector<DWORD>{0, 42, 42});
 
     DetectionResult chat_result;
-    chat_result.provider = Provider::Codex;
+    chat_result.provider = Provider::ChatGPT;
     ApplyOpenAIActivityToDetectionResult(
         &chat_result,
         OpenAIMergedActivity{1, L"ChatGPT is responding"},
@@ -347,10 +349,9 @@ bool RunOpenAIUiActivityContractTests() {
     if (DetectorLatchLabel(chat_result, DetectionMode::Tasks) != L"ChatGPT response") {
         return false;
     }
-    DetectionResult combined_openai;
-    combined_openai.provider = Provider::Codex;
-    combined_openai.activity_detail = L"1 Codex task + ChatGPT response";
-    if (DetectorLatchLabel(combined_openai, DetectionMode::Tasks) != L"OpenAI work") {
+    chat_result.active_task_instances = 2;
+    if (DetectorLatchLabel(chat_result, DetectionMode::Tasks) != L"ChatGPT responses" ||
+        DetectorLatchLabel(chat_result, DetectionMode::Open) != L"ChatGPT open") {
         return false;
     }
     DetectionResult codex_response;

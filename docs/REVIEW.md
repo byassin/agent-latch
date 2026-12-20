@@ -1,5 +1,11 @@
 # Source review and improvements
 
+## 2026-12-20 · 0.7.1
+
+The follow-up separates three questions: does the command match, does Codex trust it, and has work actually arrived? The packaged runtime check identified pending approvals even though all nine definitions matched. It does not approve them. The installer preserves equivalent existing definitions and repairs outdated commands in place.
+
+Regular ChatGPT is a separate provider. A newer Stop style and non-product thread titles made the previous single response signal unreliable. Regression cases exercise concurrent activity, independent release, stale signals and preference migration. Synthetic tests and hidden renders do not establish live delivery in every app version, conversation or language. See [verification steps](INTEGRATIONS.md#verify-both-sources).
+
 ## 2026-12-20 · 0.7.0
 
 This pass reviewed detection, release timing, Windows power requests, startup, settings, installer ownership, CLI validation, status reports and the native interface. These changes ship together with the new History and Health tabs and per-agent release controls.

@@ -53,18 +53,22 @@ DashboardState Fixture(Appearance appearance) {
     state.settings.appearance = appearance;
     state.active = state.manual_active = true;
     state.now = 1000; state.manual_deadline = 28801000;
-    state.settings.SetProviderDelay(Provider::Codex, 30);
+    state.settings.SetProviderDelay(Provider::Codex, 60);
+    state.settings.SetProviderDelay(Provider::ChatGPT, 30);
     state.settings.SetProviderDelay(Provider::ClaudeCode, 300);
     state.checked_at = state.history_at = L"08:24:30";
     state.signals[0].last_detection = L"Task 08:24:29";
     state.signals[1].last_hook = L"08:24:17";
-    state.signals[2].last_hook = L"08:22:01";
+    state.signals[1].hook_activity = true;
+    state.signals[5].last_detection = L"Reply 08:24:28";
+    state.signals[5].detected_work = true;
     state.health = std::make_shared<IntegrationChecks>(IntegrationChecks{{
-        {Provider::Codex, L"Configured", L"9/9 hooks match. Review trust with /hooks in the Codex CLI."},
+        {Provider::Codex, L"Awaiting approval", L"Review AgentLatch in Settings > Hooks or use /hooks in the Codex CLI."},
         {Provider::ClaudeCode, L"Configured", L"15/15 hooks match. Run a task to verify delivery."},
         {Provider::Cursor, L"Configured", L"8/8 hooks match. Run a task to verify delivery."},
         {Provider::OpenCode, L"Built-in", L"No hooks needed. Run opencode.exe to check process activity."},
-        {Provider::GeminiCli, L"Incomplete", L"2/3 hooks match this app. Check paths or repair from the tray."}
+        {Provider::GeminiCli, L"Incomplete", L"2/3 hooks match this app. Check paths or repair from the tray."},
+        {Provider::ChatGPT, L"Built-in", L"Responses are detected separately from Codex."}
     }});
     auto history = std::make_shared<SleepHistory>();
     history->summary = L"24h · Local time · 1 sleep event";
@@ -197,7 +201,7 @@ bool RunDashboardContractTests(const std::wstring& output_directory) {
             for (int id : {kManualStart, kManualStop, 420, 421, kStatusReport}) {
                 CHECK((GetWindowLongPtrW(GetDlgItem(parent, id), GWL_STYLE) & BS_TYPEMASK) == BS_PUSHBUTTON);
             }
-            for (int index = 0; index < 5; ++index) {
+            for (int index = 0; index < 6; ++index) {
                 HWND combo = GetDlgItem(parent, kModeFirst + index);
                 HWND delay = GetDlgItem(parent, 330 + index);
                 CHECK(delay && SendMessageW(delay, CB_GETCOUNT, 0, 0) == 7);
@@ -366,12 +370,34 @@ bool RunDashboardContractTests(const std::wstring& output_directory) {
             controls.Update(state);
             CHECK(controls.ActionForCommand(MAKEWPARAM(502, BN_CLICKED)) == UiAction::CheckHealth);
             CHECK(controls.ActionForCommand(MAKEWPARAM(602, BN_CLICKED)) == UiAction::RefreshHistory);
-            CHECK(SendMessageW(GetDlgItem(parent, 330), CB_GETCURSEL, 0, 0) == 1);
+            CHECK(SendMessageW(GetDlgItem(parent, 330), CB_GETCURSEL, 0, 0) == 2);
+            CHECK(SendMessageW(GetDlgItem(parent, 335), CB_GETCURSEL, 0, 0) == 1);
             CHECK(SendMessageW(GetDlgItem(parent, 331), CB_GETCURSEL, 0, 0) == 4);
             HWND history_list = GetDlgItem(parent, 603);
             CHECK(ListView_GetItemCount(history_list) == 6);
             CHECK(CellText(history_list, 2, 1) == L"Windows sleep");
             CHECK(WindowText(GetDlgItem(parent, 531)) == L"Hook 08:24:17");
+            CHECK(WindowText(GetDlgItem(parent, 520)) == L"Awaiting approval");
+            CHECK(WindowText(GetDlgItem(parent, 521)) == L"Verified working");
+            CHECK(WindowText(GetDlgItem(parent, 522)) == L"Configured");
+            CHECK(WindowText(GetDlgItem(parent, 525)) == L"Verified working");
+            {
+                auto health_test = state;
+                health_test.signals[0].hook_activity = true;
+                health_test.signals[5] = {};
+                health_test.signals[5].last_detection = L"Open 08:24:29";
+                controls.Update(health_test);
+                CHECK(WindowText(GetDlgItem(parent, 520)) == L"Awaiting approval");
+                CHECK(WindowText(GetDlgItem(parent, 525)) == L"Built-in");
+                auto statuses = std::make_shared<IntegrationChecks>(*state.health);
+                (*statuses)[0].status = L"Trusted";
+                health_test.health = statuses;
+                controls.Update(health_test);
+                CHECK(WindowText(GetDlgItem(parent, 520)) == L"Verified working");
+                health_test.signals[0].hook_activity = false;
+                controls.Update(health_test);
+                CHECK(WindowText(GetDlgItem(parent, 520)) == L"Trusted");
+            }
             CHECK(WindowText(GetDlgItem(parent, 524)) == L"Incomplete");
             state.reading_history = state.checking_health = true;
             controls.Update(state);
@@ -426,7 +452,7 @@ bool RunDashboardContractTests(const std::wstring& output_directory) {
                                            DashboardPage::History, DashboardPage::Settings}) {
                     controls.SelectPage(page); CHECK(controls.ValidateLayout());
                     if (page == DashboardPage::Agents) {
-                        for (int index = 0; index < 5; ++index) {
+                        for (int index = 0; index < 6; ++index) {
                             CHECK(TextFits(GetDlgItem(parent, 310 + index)) && TextFits(GetDlgItem(parent, 320 + index)));
                         }
                         CHECK(TextFits(GetDlgItem(parent, 100)) && TextFits(GetDlgItem(parent, 101)));
@@ -445,7 +471,7 @@ bool RunDashboardContractTests(const std::wstring& output_directory) {
                         CHECK(selector.bottom <= first.top);
                     } else if (page == DashboardPage::Health) {
                         for (int base : {510, 520, 530, 540}) {
-                            for (int i = 0; i < 5; ++i) { CHECK(TextFits(GetDlgItem(parent, base + i))); }
+                            for (int i = 0; i < 6; ++i) { CHECK(TextFits(GetDlgItem(parent, base + i))); }
                         }
                         CHECK(TextFits(GetDlgItem(parent, 501)) && TextFits(GetDlgItem(parent, 502)));
                     } else if (page == DashboardPage::History) {
@@ -502,7 +528,7 @@ bool RunDashboardContractTests(const std::wstring& output_directory) {
                     return TextFits(title) && TextFits(detail) && TextFits(GetDlgItem(parent, 96)) &&
                         TextFits(GetDlgItem(parent, 72)) && TextFits(GetDlgItem(parent, 322));
                 };
-                for (auto provider : {Provider::Codex, Provider::ClaudeCode, Provider::Cursor, Provider::OpenCode, Provider::GeminiCli}) {
+                for (auto provider : {Provider::Codex, Provider::ClaudeCode, Provider::Cursor, Provider::OpenCode, Provider::GeminiCli, Provider::ChatGPT}) {
                     summary.settings.SetProviderMode(provider, DetectionMode::Off);
                 }
                 CHECK(refresh() && WindowText(title) == L"Agent tracking is off");
@@ -595,8 +621,9 @@ bool RunDashboardContractTests(const std::wstring& output_directory) {
                 state.latches[0].label = L"Codex task"; state.latches[0].provider = Provider::Codex;
                 state.latches[0].kind = LatchKind::Detector; state.latches[0].instance_count = 2;
                 state.latches[1].label = L"Claude Code · general-purpose";
-                state.latches[2].label = L"Cursor task"; state.latches[2].provider = Provider::Cursor;
-                state.latches[3].label = L"Claude Code · release grace";
+                state.latches[2].label = L"ChatGPT response"; state.latches[2].provider = Provider::ChatGPT;
+                state.latches[2].kind = LatchKind::Detector;
+                state.latches[3].label = L"Cursor · release grace"; state.latches[3].provider = Provider::Cursor;
                 state.latches[3].in_grace_period = true; state.latches[3].expires_at = state.now + 120000;
                 CHECK(ExportDashboardScreenshots(state, JoinPath(root, L"busy"), dpi));
             }

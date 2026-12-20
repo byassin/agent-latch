@@ -42,6 +42,8 @@ enum class DashboardPage { Overview, Agents, Health, History, Settings };
 struct ProviderSignals {
     std::wstring last_hook;
     std::wstring last_detection;
+    bool hook_activity{false};
+    bool detected_work{false};
 };
 
 struct DashboardState {
@@ -58,7 +60,7 @@ struct DashboardState {
     ULONGLONG now{0};
     std::vector<Latch> latches;
     Settings settings;
-    std::array<ProviderSignals, 5> signals{};
+    std::array<ProviderSignals, 6> signals{};
     std::shared_ptr<const SleepHistory> history;
     std::shared_ptr<const IntegrationChecks> health;
     bool checking_health{false};

@@ -11,7 +11,9 @@ bool RunStatusReportSelfTests(const std::wstring& output_directory) {
     StatusReportState report;
     report.captured_utc_ms = 100000;
     report.dashboard.settings.SetProviderDelay(Provider::Codex, 60);
+    report.dashboard.settings.SetProviderDelay(Provider::ChatGPT, 30);
     report.dashboard.signals[0].last_hook = L"SECRET_TIME";
+    report.dashboard.signals[0].hook_activity = true;
     auto history = std::make_shared<SleepHistory>();
     history->summary = L"SECRET_HISTORY";
     report.dashboard.history = history;
@@ -34,6 +36,11 @@ bool RunStatusReportSelfTests(const std::wstring& output_directory) {
     CHECK_REPORT(BuildStatusReport(report).find("\"composer_state\": \"disabled\"") != std::string::npos);
     report.dashboard.settings.codex_mode = DetectionMode::Tasks;
     report.composer.state = OpenAIResponseState::Inactive;
+    report.chatgpt_composer = {OpenAIResponseState::Responding, OpenAISurface::ChatGPT, 999};
+    Latch chat;
+    chat.provider = Provider::ChatGPT;
+    chat.kind = LatchKind::Detector;
+    report.dashboard.latches.push_back(chat);
     CHECK_REPORT(json.find("SECRET") == std::string::npos);
     CHECK_REPORT(json.find("\"remaining_seconds\": 2") != std::string::npos);
     CHECK_REPORT(json.find("\"instances\": 3, \"grace_sources\": 1") != std::string::npos);

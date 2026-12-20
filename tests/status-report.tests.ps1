@@ -8,6 +8,12 @@ if($report.idle_sleep_request_confirmed -ne $true -or $report.power.system_reque
 $codex=@($report.providers | Where-Object key -eq codex)
 if($codex.Count -ne 1 -or $codex[0].instances -ne 3 -or $codex[0].grace_sources -ne 1){throw 'Provider counts wrong'}
 if($codex[0].composer_state -ne 'idle'){throw 'Composer state missing'}
+if($codex[0].hook_activity_this_run -ne $true){throw 'Current hook activity missing'}
+$chat=@($report.providers | Where-Object key -eq chatgpt)
+if($chat.Count -ne 1 -or $chat[0].composer_state -ne 'responding' -or $chat[0].sources -ne 1 -or
+   $chat[0].instances -ne 1 -or $chat[0].release_delay_seconds -ne 30 -or $chat[0].grace_sources -ne 0){
+    throw 'ChatGPT must report its own response state, counts and release delay'
+}
 if($codex[0].release_delay_seconds -ne 60 -or $codex[0].hook_delay_seconds -ne 60 -or $codex[0].delay_overridden -ne $true){throw 'Override missing'}
 $claude=$report.providers | Where-Object key -eq claude
 if($claude.hook_delay_seconds -ne 5 -or $claude.delay_overridden -ne $false -or $claude.release_delay_seconds -ne $report.preferences.release_delay_seconds){throw 'Inherited delay missing'}

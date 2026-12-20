@@ -36,11 +36,18 @@ constexpr int kReleaseDelay = 460, kReleaseLabel = 461, kReleaseHint = 462;
 constexpr std::array<DWORD, 6> kReleaseSeconds = {30, 60, 180, 300, 600, 1800};
 constexpr std::array<const wchar_t*, 6> kReleaseLabels = {
     L"30 seconds", L"1 minute", L"3 minutes (default)", L"5 minutes", L"10 minutes", L"30 minutes"};
-constexpr std::array<Provider, 5> kProviders = {
-    Provider::Codex, Provider::ClaudeCode, Provider::Cursor, Provider::OpenCode, Provider::GeminiCli};
-constexpr std::array<const wchar_t*, 5> kProviderLabels = {
-    L"Codex / ChatGPT", L"Claude", L"Cursor", L"OpenCode", L"Antigravity / Gemini"};
+constexpr std::array<Provider, 6> kProviders = {
+    Provider::Codex, Provider::ClaudeCode, Provider::Cursor, Provider::OpenCode, Provider::GeminiCli, Provider::ChatGPT};
+constexpr std::array<const wchar_t*, 6> kProviderLabels = {
+    L"Codex", L"Claude", L"Cursor", L"OpenCode", L"Antigravity / Gemini", L"ChatGPT"};
 constexpr std::array<const wchar_t*, 3> kModeLabels = {L"Tasks only", L"While open", L"Off"};
+// Keep stable provider keys/control IDs, but put the two OpenAI modes together.
+constexpr int RowFor(int index) { return index == 0 ? 0 : index == 5 ? 1 : index + 1; }
+
+bool VerifiedSignal(const IntegrationHealth& check, const ProviderSignals& signal) {
+    if (check.status == L"Built-in") { return signal.detected_work; }
+    return (check.status == L"Configured" || check.status == L"Trusted") && signal.hook_activity;
+}
 
 HFONT Font(UINT dpi, int points, int weight) {
     return CreateFontW(-MulDiv(points, static_cast<int>(dpi), 72), 0, 0, 0, weight,
@@ -139,6 +146,7 @@ COLORREF ProviderColor(Provider provider) {
     switch (provider) {
         case Provider::Manual: return RGB(37, 99, 235);
         case Provider::Codex: return RGB(5, 150, 105);
+        case Provider::ChatGPT: return RGB(21, 172, 132);
         case Provider::ClaudeCode: return RGB(217, 119, 6);
         case Provider::Cursor: return RGB(124, 58, 237);
         case Provider::OpenCode: return RGB(13, 148, 136);
@@ -159,8 +167,9 @@ std::wstring LatchSecondaryText(const Latch& latch, ULONGLONG now) {
     if (latch.kind == LatchKind::Detector) {
         if (latch.detail == L"Process activity detected") { return L"Process activity"; }
         if (latch.label.ends_with(L" open")) { return L"App open"; }
-        if (latch.detail.find(L"ChatGPT response") != std::wstring::npos &&
-            latch.detail.find(L"Codex task") != std::wstring::npos) { return L"Codex + ChatGPT"; }
+        if (latch.provider == Provider::ChatGPT) {
+            return latch.instance_count > 1 ? std::to_wstring(latch.instance_count) + L" replies" : L"Responding";
+        }
         return latch.instance_count > 1 ? std::to_wstring(latch.instance_count) + L" tasks running" : L"1 task running";
     }
     return FormatCountdown(latch.expires_at, now);
@@ -186,8 +195,8 @@ void DashboardRenderer::Initialize(UINT dpi) {
     brand_icon_ = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_AGENTLATCH),
         IMAGE_ICON, Scale(32), Scale(32), LR_DEFAULTCOLOR));
 }
-SIZE DashboardRenderer::PreferredClientSize() const { return {Scale(680), Scale(520)}; }
-SIZE DashboardRenderer::MinimumClientSize() const { return {Scale(600), Scale(460)}; }
+SIZE DashboardRenderer::PreferredClientSize() const { return {Scale(680), Scale(556)}; }
+SIZE DashboardRenderer::MinimumClientSize() const { return {Scale(600), Scale(500)}; }
 void DashboardRenderer::Paint(HDC target, const RECT& client, const DashboardState& state) {
     const auto palette = ResolveDashboardPalette(state.settings.appearance, WindowsHighContrast());
     HBRUSH background = CreateSolidBrush(palette.background); FillRect(target, &client, background); DeleteObject(background);
@@ -289,7 +298,7 @@ bool DashboardControls::Initialize(HWND parent, UINT dpi) {
     Text(L"Default: use the delay here for detected activity", kAgentsHint, agents);
     Text(L"Tracking", kModeCaption, agents);
     Text(L"Release delay", kDelayCaption, agents);
-    for (std::size_t index = 0; index < kProviders.size(); ++index) {
+    for (std::size_t index : {0u, 5u, 1u, 2u, 3u, 4u}) {
         const int offset = static_cast<int>(index);
         Text(kProviderLabels[index], kProviderName + offset, agents);
         Text(L"", kProviderDetail + offset, agents);
@@ -323,7 +332,7 @@ bool DashboardControls::Initialize(HWND parent, UINT dpi) {
     Text(L"Integration health", kHealthTitle, health);
     Text(L"", kHealthHint, health);
     Add(L"BUTTON", L"Run check", WS_TABSTOP | BS_PUSHBUTTON, kCheckHealth, health);
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 6; ++i) {
         Text(kProviderLabels[static_cast<std::size_t>(i)], kHealthName + i, health);
         Text(L"", kHealthStatus + i, health);
         Text(L"", kHealthSignal + i, health);
@@ -405,19 +414,19 @@ void DashboardControls::SetDpi(UINT dpi) {
         if (control.id == kStatusTitle) { font = title_font_; }
         else if (control.id == kReasonsTitle || control.id == kAgentsTitle || control.id == kSettingsTitle ||
                  control.id == kEmptyTitle || control.id == kHistoryTitle || control.id == kHealthTitle ||
-                 (control.id >= kHealthName && control.id < kHealthName + 5) ||
-                 control.id == kManualStatus || (control.id >= kProviderName && control.id < kProviderName + 5)) {
+                 (control.id >= kHealthName && control.id < kHealthName + 6) ||
+                 control.id == kManualStatus || (control.id >= kProviderName && control.id < kProviderName + 6)) {
             font = heading_font_;
         } else if (control.id == kStatusDetail || control.id == kReasonsCount || control.id == kManualHint ||
                    control.id == kAgentsHint || control.id == kEmptyHint || control.id == kReleaseHint ||
                    control.id == kHealthHint || control.id == kHistoryHint || control.id == kHistoryDetail ||
                    control.id == kModeCaption || control.id == kDelayCaption ||
-                   (control.id >= kHealthSignal && control.id < kHealthDetail + 5) ||
-                   (control.id >= kProviderDetail && control.id < kProviderDetail + 5) ||
+                   (control.id >= kHealthSignal && control.id < kHealthDetail + 6) ||
+                   (control.id >= kProviderDetail && control.id < kProviderDetail + 6) ||
                    (control.id >= kSettingHint && control.id < kSettingHint + 3)) { font = small_font_; }
         SendMessageW(control.window, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        if ((control.id >= kModeFirst && control.id < kModeFirst + 5) || control.id == kAppearance ||
-            (control.id >= kProviderDelay && control.id < kProviderDelay + 5) ||
+        if ((control.id >= kModeFirst && control.id < kModeFirst + 6) || control.id == kAppearance ||
+            (control.id >= kProviderDelay && control.id < kProviderDelay + 6) ||
             control.id == kManualDuration || control.id == kReleaseDelay) {
             SendMessageW(control.window, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), Scale(22));
             SendMessageW(control.window, CB_SETITEMHEIGHT, 0, Scale(22));
@@ -518,9 +527,9 @@ void DashboardControls::Layout() {
     Place(kReleaseHint, left, top + Scale(42), width - Scale(188), Scale(17));
     Place(kModeCaption, right - Scale(256), top + Scale(61), Scale(124), Scale(19));
     Place(kDelayCaption, right - Scale(120), top + Scale(61), Scale(120), Scale(19));
-    const int row_height = std::clamp((bottom - top - Scale(80)) / 5, Scale(37), Scale(58));
-    for (int index = 0; index < 5; ++index) {
-        const int row = top + Scale(80) + row_height * index + (row_height - Scale(37)) / 2;
+    const int row_height = std::clamp((bottom - top - Scale(80)) / 6, Scale(37), Scale(58));
+    for (int index = 0; index < 6; ++index) {
+        const int row = top + Scale(80) + row_height * RowFor(index) + (row_height - Scale(37)) / 2;
         Place(kProviderName + index, left, row, width - Scale(264), Scale(19));
         Place(kProviderDetail + index, left, row + Scale(19), width - Scale(264), Scale(17));
         Place(kModeFirst + index, right - Scale(256), row + Scale(4), Scale(124), Scale(150));
@@ -529,12 +538,12 @@ void DashboardControls::Layout() {
     Place(kHealthTitle, left, top, width - Scale(125), Scale(22));
     Place(kHealthHint, left, top + Scale(24), width - Scale(125), Scale(20));
     Place(kCheckHealth, right - Scale(112), top, Scale(112), Scale(30));
-    const int check_height = (bottom - top - Scale(48)) / 5;
-    for (int i = 0; i < 5; ++i) {
-        const int y = top + Scale(48) + i * check_height + (check_height - Scale(38)) / 2;
+    const int check_height = (bottom - top - Scale(48)) / 6;
+    for (int i = 0; i < 6; ++i) {
+        const int y = top + Scale(48) + RowFor(i) * check_height + (check_height - Scale(38)) / 2;
         Place(kHealthName + i, left, y, Scale(150), Scale(19));
-        Place(kHealthStatus + i, left + Scale(153), y, Scale(107), Scale(19));
-        Place(kHealthSignal + i, left + Scale(262), y + Scale(1), width - Scale(262), Scale(19));
+        Place(kHealthStatus + i, left + Scale(153), y, Scale(142), Scale(19));
+        Place(kHealthSignal + i, left + Scale(300), y + Scale(1), width - Scale(300), Scale(19));
         Place(kHealthDetail + i, left, y + Scale(20), width, Scale(18));
     }
     Place(kHistoryTitle, left, top, width - Scale(125), Scale(22));
@@ -725,9 +734,14 @@ void DashboardControls::UpdateDiagnostics(bool history_changed) {
         if (recent.empty()) { recent = L"No signal yet"; }
         if (!state_.settings.IsProviderEnabled(kProviders[i])) { recent = L"Tracking off"; }
         TextValue(kHealthName + index, kProviderLabels[i]);
-        TextValue(kHealthStatus + index, check ? check->status : L"—");
+        const bool verified = check && VerifiedSignal(*check, signal);
+        TextValue(kHealthStatus + index, verified ? L"Verified working" : check ? check->status : L"—");
         TextValue(kHealthSignal + index, recent);
-        TextValue(kHealthDetail + index, check ? check->detail : L"");
+        TextValue(kHealthDetail + index, !verified ? (check ? check->detail : L"") :
+            check->status == L"Built-in" ?
+                (kProviders[i] == Provider::ChatGPT ? L"ChatGPT response detected since startup." :
+                                                     L"Process activity detected since startup.") :
+                L"Received a lifecycle event since startup. Individual hooks may differ.");
     }
     TextValue(kHistoryTitle, state_.history ? L"Sleep history  ·  Updated " + state_.history_at : L"Sleep history");
     TextValue(kHistoryHint, state_.reading_history ? L"Reading local events…" :
@@ -907,7 +921,7 @@ bool DashboardControls::ReadManualCommand(WPARAM command, unsigned int* hours) {
 }
 bool DashboardControls::ReadProviderChange(WPARAM command, Provider* provider, DetectionMode* mode) const {
     const unsigned int id = LOWORD(command);
-    if (HIWORD(command) != CBN_SELCHANGE || id < kModeFirst || id >= kModeFirst + 5 || provider == nullptr || mode == nullptr) { return false; }
+    if (HIWORD(command) != CBN_SELCHANGE || id < kModeFirst || id >= kModeFirst + 6 || provider == nullptr || mode == nullptr) { return false; }
     const auto selection = SendMessageW(Find(static_cast<int>(id)), CB_GETCURSEL, 0, 0);
     if (selection < 0 || selection > 2) { return false; }
     *provider = kProviders[id - kModeFirst]; *mode = IndexMode(static_cast<int>(selection)); return true;
@@ -932,17 +946,20 @@ HBRUSH DashboardControls::ControlColor(HDC dc, HWND control) const {
     const int id = GetDlgCtrlID(control);
     bool page = false;
     for (const auto& entry : controls_) { if (entry.window == control) { page = entry.page >= 0; break; } }
-    if ((id >= kModeFirst && id < kModeFirst + 5) || (id >= kProviderDelay && id < kProviderDelay + 5)) { page = false; }
+    if ((id >= kModeFirst && id < kModeFirst + 6) || (id >= kProviderDelay && id < kProviderDelay + 6)) { page = false; }
     COLORREF status = palette_.text;
-    if (id >= kHealthStatus && id < kHealthStatus + 5 && state_.health) {
-        const auto& label = (*state_.health)[static_cast<std::size_t>(id - kHealthStatus)].status;
-        status = label == L"Configured" || label == L"Built-in" ? palette_.accent : palette_.warning;
+    if (id >= kHealthStatus && id < kHealthStatus + 6 && state_.health) {
+        const auto index = static_cast<std::size_t>(id - kHealthStatus);
+        const auto& check = (*state_.health)[index];
+        status = VerifiedSignal(check, state_.signals[index]) ? palette_.accent :
+            check.status == L"Configured" || check.status == L"Built-in" || check.status == L"Trusted" ?
+            palette_.text : palette_.warning;
     }
     SetTextColor(dc, id == kStatusTitle ? StatusColor(state_) :
         id == kHealthHint || id == kHistoryHint || id == kHistoryDetail ||
-        id == kModeCaption || id == kDelayCaption || (id >= kHealthDetail && id < kHealthDetail + 5) ||
+        id == kModeCaption || id == kDelayCaption || (id >= kHealthDetail && id < kHealthDetail + 6) ||
         id == kStatusDetail || id == kManualHint || id == kReasonsCount || id == kAgentsHint || id == kEmptyHint || id == kReleaseHint ||
-        (id >= kProviderDetail && id < kProviderDetail + 5) || (id >= kSettingHint && id < kSettingHint + 3) ?
+        (id >= kProviderDetail && id < kProviderDetail + 6) || (id >= kSettingHint && id < kSettingHint + 3) ?
         palette_.muted : status);
     SetBkColor(dc, page ? page_color_ : palette_.background);
     return page ? page_brush_ : background_;
@@ -963,7 +980,7 @@ bool DashboardControls::ReadReleaseDelayChange(WPARAM command, DWORD* seconds) c
 }
 bool DashboardControls::ReadProviderDelayChange(WPARAM command, Provider* provider, DWORD* seconds) const {
     const int index = LOWORD(command) - kProviderDelay;
-    if (!provider || !seconds || index < 0 || index >= 5 || HIWORD(command) != CBN_SELCHANGE) { return false; }
+    if (!provider || !seconds || index < 0 || index >= 6 || HIWORD(command) != CBN_SELCHANGE) { return false; }
     HWND combo = Find(kProviderDelay + index);
     const auto choice = SendMessageW(combo, CB_GETCURSEL, 0, 0);
     if (choice < 0 || choice > 7) { return false; }

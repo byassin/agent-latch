@@ -29,6 +29,8 @@ const wchar_t* ProviderName(Provider provider) {
             return L"OpenCode";
         case Provider::GeminiCli:
             return L"Google Antigravity";
+        case Provider::ChatGPT:
+            return L"ChatGPT";
         case Provider::External:
             return L"External";
     }
@@ -60,6 +62,8 @@ const wchar_t* ProviderKey(Provider provider) {
             return L"opencode";
         case Provider::GeminiCli:
             return L"gemini";
+        case Provider::ChatGPT:
+            return L"chatgpt";
         case Provider::External:
             return L"external";
     }
@@ -70,6 +74,9 @@ Provider ProviderFromString(const std::wstring& value) {
     const std::wstring normalized = Lowercase(value);
     if (normalized == L"codex" || normalized == L"openai") {
         return Provider::Codex;
+    }
+    if (normalized == L"chatgpt") {
+        return Provider::ChatGPT;
     }
     if (normalized == L"claude" || normalized == L"claude-code" || normalized == L"claudecode") {
         return Provider::ClaudeCode;
