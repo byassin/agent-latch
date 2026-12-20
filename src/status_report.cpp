@@ -9,9 +9,9 @@
 namespace agent_latch {
 namespace {
 const char* Boolean(bool value) { return value ? "true" : "false"; }
-const char* ComposerStatus(const StatusReportState& report) {
-    if (report.dashboard.settings.codex_mode != DetectionMode::Tasks) { return "disabled"; }
-    const auto& c = report.composer;
+const char* ComposerStatus(const StatusReportState& report, Provider provider) {
+    if (report.dashboard.settings.ProviderMode(provider) != DetectionMode::Tasks) { return "disabled"; }
+    const auto& c = provider == Provider::ChatGPT ? report.chatgpt_composer : report.composer;
     const auto now = report.dashboard.now;
     if (!c.observed_at || c.observed_at > now || now - c.observed_at > kOpenAIActivityMaximumAgeMilliseconds ||
         c.surface == OpenAISurface::Unknown || c.state == OpenAIResponseState::Unknown) { return "unavailable"; }
@@ -59,8 +59,8 @@ std::string BuildStatusReport(const StatusReportState& report) {
         << ", \"until_windows_restarts\": " << Boolean(state.manual_active && state.manual_deadline == 0)
         << ", \"remaining_seconds\": " << (state.manual_active && state.manual_deadline != 0 ? remaining / 1000 + (remaining % 1000 != 0) : 0) << "},\n"
         << "  \"providers\": [\n";
-    constexpr std::array<Provider, 7> providers = {Provider::Manual, Provider::Codex, Provider::ClaudeCode,
-        Provider::Cursor, Provider::OpenCode, Provider::GeminiCli, Provider::External};
+    constexpr std::array<Provider, 8> providers = {Provider::Manual, Provider::Codex, Provider::ClaudeCode,
+        Provider::Cursor, Provider::OpenCode, Provider::GeminiCli, Provider::ChatGPT, Provider::External};
     for (std::size_t index = 0; index < providers.size(); ++index) {
         const auto provider = providers[index];
         unsigned int sources = 0, grace = 0;
@@ -77,13 +77,14 @@ std::string BuildStatusReport(const StatusReportState& report) {
                 << ", \"delay_overridden\": " << Boolean(state.settings.ProviderDelayOverride(provider) != 0);
         }
         out << ", \"sources\": " << sources << ", \"instances\": " << instances << ", \"grace_sources\": " << grace;
-        if (provider == Provider::Codex) {
-            out << ", \"composer_state\": \"" << ComposerStatus(report) << '"';
+        if (provider == Provider::Codex || provider == Provider::ChatGPT) {
+            out << ", \"composer_state\": \"" << ComposerStatus(report, provider) << '"';
         }
         if (provider == Provider::Codex || provider == Provider::ClaudeCode) {
             const bool codex = provider == Provider::Codex;
             out << ", \"hook_expected\": " << Boolean(codex ? state.settings.codex_integration_expected : state.settings.claude_integration_expected)
-                << ", \"hook_seen\": " << Boolean(codex ? state.settings.codex_hook_seen : state.settings.claude_hook_seen);
+                << ", \"hook_seen\": " << Boolean(codex ? state.settings.codex_hook_seen : state.settings.claude_hook_seen)
+                << ", \"hook_activity_this_run\": " << Boolean(state.signals[static_cast<std::size_t>(provider) - 1].hook_activity);
         }
         out << '}' << (index + 1 == providers.size() ? "\n" : ",\n");
     }

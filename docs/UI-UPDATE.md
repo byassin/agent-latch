@@ -23,6 +23,10 @@ Activity is a live status list, not a selection box. Each row shows its source, 
 
 Some sources aggregate several tasks. The count is real detection metadata; it is not a list of individual task names. AgentLatch does not read chat prompts or responses, and does not invent missing task details. An Active status is not a task-completion estimate. A release-grace countdown describes protection timing only.
 
+## New in 0.7.1
+
+Use separate **ChatGPT** and **Codex** rows on **Agents** to set different tracking modes and release delays. **Health → Run check** distinguishes Codex approval from live signal delivery. [Verify both sources](INTEGRATIONS.md#verify-both-sources).
+
 ## New in 0.7.0
 
 In **Agents**, select a release delay next to a tracking mode. The **Health** tab checks integration setup without sending a task. **History** is the only selectable event table: choose an entry for details of a recorded power transition. See the [five-tab guide](INTERFACE.md).
@@ -35,7 +39,7 @@ These lossless 1020 × 780 PNGs are **synthetic test fixtures**, rendered from t
 
 ![Light interface with read-only activity and visible manual controls](../assets/light/dashboard.png)
 
-The preferred client remains 680 × 520 logical pixels, with a 600 × 460 minimum. The activity list scrolls normally without making the whole window a scrolling page.
+The preferred client is 680 × 556 logical pixels, with a 600 × 500 minimum. The activity list scrolls normally without making the whole window a scrolling page.
 
 ## Verification boundaries
 

@@ -13,6 +13,7 @@ enum class Provider {
     Cursor,
     OpenCode,
     GeminiCli,
+    ChatGPT,
     External,
 };
 

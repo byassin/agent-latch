@@ -217,6 +217,10 @@ try {
     }
     $codexConfig = [System.IO.File]::ReadAllText($codexPath) | ConvertFrom-Json
     $codexCommand = $codexConfig.hooks.Interrupt[0].hooks[0].command
+    if ($codexConfig.hooks.SessionStart[0].hooks[0].command -cne $codexCommand -or
+        $codexConfig.hooks.SessionStart[0].hooks[1].command -cne 'existing-codex-tool.exe') {
+        throw 'Repairing a broken Codex path moved another command out of its original trust slot.'
+    }
     foreach ($shellName in @('cmd.exe','powershell.exe','pwsh.exe')) {
         if (-not (Get-Command $shellName -ErrorAction SilentlyContinue)) { continue }
         $info = [Diagnostics.ProcessStartInfo]::new()
@@ -322,6 +326,42 @@ try {
         throw 'Antigravity installer was not idempotent.'
     }
 
+    # Codex approval keys include event, group and handler position. Preserve
+    # the existing definition, even when it differs from fresh install defaults.
+    $start = $codexConfig.hooks.SessionStart[0]
+    $start | Add-Member -NotePropertyName matcher -NotePropertyValue '*'
+    $start.hooks[0].command = $codexCommand.Replace($hookExecutablePath, $hookExecutablePath.ToUpperInvariant())
+    $start.hooks[0].timeout = 8
+    $start.hooks[0] | Add-Member -NotePropertyName statusMessage -NotePropertyValue 'Checking activity'
+    $start.hooks[0] | Add-Member -NotePropertyName async -NotePropertyValue $true
+    $codexConfig.hooks.Stop[0].hooks[0] | Add-Member -NotePropertyName enabled -NotePropertyValue $false
+    $codexConfig.hooks.SessionStart += [pscustomobject]@{ hooks = @(
+        [pscustomobject]@{ type = 'command'; command = 'extra-codex-tool.exe' }
+    ) }
+    Write-Utf8Json $codexPath $codexConfig
+    $before = [IO.File]::ReadAllText($codexPath)
+    $beforeStart = $codexConfig.hooks.SessionStart | ConvertTo-Json -Depth 16 -Compress
+    New-ItemProperty -Path $statusKey -Name 'IntegrationCommandCodex' -Value $start.hooks[0].command -PropertyType String -Force | Out-Null
+    & $installer -Provider Codex -AgentLatchPath $hookExecutablePath -ConfigRoot $testRoot -IntegrationStatusKeyOverride $statusKey
+    if ([IO.File]::ReadAllText($codexPath) -cne $before -or (Get-ItemProperty $statusKey).HookSeenCodex -ne 1) {
+        throw 'Reinstall rewrote an equivalent Codex command or reset the healthy marker.'
+    }
+
+    $codexConfig.hooks.Interrupt[0].hooks[0].timeout = 20
+    $codexConfig.hooks.SessionEnd[0].hooks[0].command = '"' + $hookExecutablePath + '" --hook codex'
+    $codexConfig.hooks.PSObject.Properties.Remove('SubagentStart')
+    Write-Utf8Json $codexPath $codexConfig
+    & $installer -Provider Codex -AgentLatchPath $hookExecutablePath -ConfigRoot $testRoot -IntegrationStatusKeyOverride $statusKey
+    $repaired = [IO.File]::ReadAllText($codexPath) | ConvertFrom-Json
+    if (($repaired.hooks.SessionStart | ConvertTo-Json -Depth 16 -Compress) -cne $beforeStart -or
+        $repaired.hooks.Stop[0].hooks[0].enabled -ne $false -or
+        $repaired.hooks.Interrupt[0].hooks[0].timeout -ne 3 -or
+        $repaired.hooks.SessionEnd[0].hooks[0].command -cne $codexCommand -or
+        $repaired.hooks.SubagentStart[0].hooks[0].command -cne $codexCommand -or
+        (Count-AgentLatchProviderEntry $repaired 'codex') -ne 9) {
+        throw 'Partial repair failed to preserve existing Codex definitions or fix invalid registrations.'
+    }
+
     & $installer -AgentLatchPath $hookExecutablePath -ConfigRoot $testRoot -IntegrationStatusKeyOverride $statusKey -Uninstall
     $integrationStatus = Get-ItemProperty -Path $statusKey
     if ($integrationStatus.IntegrationExpectedCodex -ne 0 -or
@@ -355,7 +395,8 @@ try {
         throw 'Uninstall removed an unrelated or custom shell command.'
     }
     $codexConfig = [System.IO.File]::ReadAllText($codexPath) | ConvertFrom-Json
-    if ((Count-Command $codexConfig 'existing-codex-tool.exe') -ne 1) { throw 'The existing Codex hook was not preserved.' }
+    if ((Count-Command $codexConfig 'existing-codex-tool.exe') -ne 1 -or
+        (Count-Command $codexConfig 'extra-codex-tool.exe') -ne 1) { throw 'An existing Codex hook was not preserved.' }
 
     $backups = @(Get-ChildItem -Path $testRoot -Recurse -File -Filter '*.agentlatch-backup-*')
     if ($backups.Count -lt 4) { throw 'Expected backups were not created.' }

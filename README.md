@@ -8,7 +8,7 @@
 
 AgentLatch is a lightweight, open-source Windows tray app that prevents idle sleep while AI agents work—or whenever you explicitly need your PC to stay awake. It understands concurrent agents, exposes every active reason, and lets normal Windows sleep behavior return after the final source, manual session, and safety grace finish.
 
-**New in 0.7.0:** See what happened overnight, check whether your agents are connected, and set different release delays for each agent. [Download the Windows installer](https://github.com/byassin/agent-latch/releases/latest) · [What changed](CHANGELOG.md)
+**New in 0.7.1:** Track regular ChatGPT replies separately from Codex, give them different release delays, and check whether Codex trusts your hooks. [Download the Windows installer](https://github.com/byassin/agent-latch/releases/latest) · [What changed](CHANGELOG.md)
 
 This release also updates ChatGPT response detection, handles interruptions in Claude Code and Codex, and restores active Windows requests after resume. See the [review and validation notes](docs/REVIEW.md).
 
@@ -17,7 +17,7 @@ Existing tracking modes and the global delay carry over. New per-agent delays st
 <p align="center">
   <img src="assets/dashboard.png" width="620" alt="AgentLatch Overview with activity-first layout and compact manual override">
 </p>
-<p align="center"><sub>AgentLatch 0.7.0 · Native controls rendered off-screen with illustrative data.</sub></p>
+<p align="center"><sub>AgentLatch 0.7.1 · Native controls rendered off-screen with illustrative data.</sub></p>
 
 ## A compact Windows utility
 
@@ -25,11 +25,11 @@ AgentLatch has five tabs, with protection status always visible:
 
 - **Overview:** a read-only live activity list shows each source, signal and status. Rows are not selectable and there is no details pane. Manual protection has explicit On/Off status, a visible duration selector, and Start/Update duration/Stop controls in its own separate group.
 - **Agents:** choose Tasks only, While open or Off, then set how long to wait after work stops. Overrides apply to detected work and lifecycle hooks.
-- **Health:** run a read-only integration check. Compare the installed configuration with the last hook and detection times seen since startup.
+- **Health:** check hook configuration, Codex approval and live signals separately. **Verified working** requires observed work in this monitor run.
 - **History:** compare the last 24 hours of Windows sleep and resume events with local protection changes. Select a row to read its full explanation.
 - **Settings:** choose screen behavior, launch at sign-in, and notifications; save a privacy-minimized status report, open diagnostics or repair integrations when needed.
 
-AgentLatch uses native Windows controls. Its preferred client is 680 × 520 logical pixels. **Settings → Appearance** offers System, Light and Dark without changing Windows' theme; high contrast takes priority. Use **Tab / Shift+Tab** between controls and **Ctrl+Tab / Ctrl+Shift+Tab** between pages. Closing leaves monitoring in the tray; right-click the tray icon and choose **Exit** to quit. See the [interface guide](docs/INTERFACE.md) and [manual/activity walkthrough](docs/UI-UPDATE.md).
+AgentLatch uses native Windows controls. Its preferred client is 680 × 556 logical pixels. **Settings → Appearance** offers System, Light and Dark without changing Windows' theme; high contrast takes priority. Use **Tab / Shift+Tab** between controls and **Ctrl+Tab / Ctrl+Shift+Tab** between pages. Closing leaves monitoring in the tray; right-click the tray icon and choose **Exit** to quit. See the [interface guide](docs/INTERFACE.md) and [manual/activity walkthrough](docs/UI-UPDATE.md).
 
 <details>
 <summary>Agents, Health, History and Settings</summary>
@@ -72,20 +72,23 @@ AgentLatch uses a Windows power request. **Sleep protection is on** means Window
 
 | Provider | Tasks mode | Open mode | Lifecycle hooks |
 |---|---|---|---|
-| OpenAI / Codex | ChatGPT response state + native Codex lifecycle + hooks/CLI activity | Unified desktop app or CLI | Codex tasks; CLI sessions and subagents |
+| Codex | Task lifecycle, response indicator, hooks or CLI activity | Unified desktop app or CLI | Local tasks and subagents |
+| ChatGPT | Recognized regular chat responses | Unified desktop app | No hook required |
 | Claude Code | Managed session/worker hooks; CLI activity for portable installs | Desktop app or CLI | Foreground work, subagents, and in-flight background tasks |
 | Cursor | Hooks + agent CLI activity | Cursor IDE or agent CLI | Agent and subagent events |
 | OpenCode | CLI activity | CLI process | External lease API |
 | Google Antigravity / Gemini CLI | Antigravity hooks + CLI activity | Antigravity app or Gemini CLI | Antigravity conversations |
 
-In **Tasks** mode, opening an Electron app by itself never latches the computer. For the unified OpenAI Windows app, AgentLatch recognizes both active ChatGPT responses and Codex task lifecycle state, when those signals are exposed. Not every hidden chat exposes its state. Claude foreground work and workers are tracked separately: `Stop`/`SubagentStop` background snapshots replace the outstanding worker set, the last worker finishing clears its protection, and `SessionEnd` clears that session's descendants. Creating a to-do task alone does not latch. Verified native Claude process ownership keeps long-running work protected and removes it when that process exits; when ownership cannot be verified, a fixed 30-minute event lease is the fallback. Idle notifications clear foreground protection without dropping known background work.
+In **Tasks** mode, opening an Electron app alone never latches the computer. ChatGPT and Codex have separate activity rows and release timers. On upgrade, ChatGPT inherits the previous Codex mode and delay. In **While open**, both can see the same Windows app, even if only one kind of conversation is open.
+
+Claude foreground work and workers are tracked separately: `Stop`/`SubagentStop` background snapshots replace the outstanding worker set, the last worker finishing clears its protection, and `SessionEnd` clears that session's descendants. Creating a to-do task alone does not latch. Verified native Claude process ownership keeps long-running work protected and removes it when that process exits; when ownership cannot be verified, a fixed 30-minute event lease is the fallback. Idle notifications clear foreground protection without dropping known background work.
 
 Detector activity is sampled every two seconds and retains a three-minute safety grace by default while the provider remains open. Ongoing CPU/I/O fallback activity is labeled **Process activity**, not a task-completion estimate or a release countdown. **Releasing in…** appears only after that activity stops; fresh activity changes it back to activity. If a protected provider disappears, a separate fixed ten-minute restart grace covers its return. Turning a provider **Off** cancels its automatic protection immediately. Choose each provider's mode from its dropdown on the **Agents** tab; changing tabs never changes a tracking mode. No detector can guarantee correct state if a provider stops emitting lifecycle events; see [Claude integration limitations](docs/INTEGRATIONS.md#claude-code).
 
 ## Choose a delay and check overnight protection
 
-1. In **Agents**, leave a provider on **Default** for the global detector delay (initially 3 minutes) and 5 seconds after the last hook. Choose 30 seconds or 1, 3, 5, 10 or 30 minutes to override both. For example, use 30 seconds for Codex / ChatGPT and 5 minutes for Claude Code. Restart recovery and manual timers are independent.
-2. In **Health**, click **Run check**. Configured means the local hooks match; it does not guarantee trust or delivery. Start work normally to see live signal times. If setup is incomplete, use **Settings → Repair integrations…**, review any provider approval and start a fresh session. OpenCode uses process detection.
+1. In **Agents**, leave a provider on **Default** for the global detector delay (initially 3 minutes) and 5 seconds after the last hook. Choose 30 seconds or 1, 3, 5, 10 or 30 minutes to override both. For example, use 30 seconds for ChatGPT, 1 minute for Codex and 5 minutes for Claude Code. Restart recovery and manual timers are independent.
+2. In **Health**, click **Run check**. **Configured** means the local commands match; **Trusted** means Codex approves them. For **Awaiting approval**, review the AgentLatch commands in **Codex → Settings → Hooks** (or `/hooks` in the Codex CLI). Only approve commands you trust. Run a fresh task to confirm delivery. Use **Settings → Repair integrations…** for missing or broken entries, not to grant approval.
 3. In **History**, click **Refresh** and look for Sleep or Standby. Compare the last recorded request with Windows' reported reason. Entries are newest first, in local time. Missing logs, rotation or an unavailable System channel can leave gaps. A prior successful request is not proof of uninterrupted protection.
 
 ## Manual keep-awake and overnight use
@@ -111,7 +114,7 @@ Setup installs AgentLatch for the current user without an administrator prompt, 
 
 Codex, Claude Code, Cursor, and Google Antigravity lifecycle integrations are installed automatically. Existing provider configuration is preserved, duplicate entries are avoided, and a timestamped backup is made before a changed JSON file is written. Claude Code hooks use its shell-free executable-and-arguments format, avoiding command-line quoting problems and returning AgentLatch's process status directly. The Windows uninstaller removes only AgentLatch's own integration entries.
 
-OpenAI desktop detection uses local Codex lifecycle markers and the packaged Windows app’s primary Send/Stop indicator. No chat command is required. The indicator is best effort: hidden conversations, unsupported languages or UI changes can make it unavailable. **Settings → Save status report** includes its state. For local Codex hooks, review and trust the commands in Codex when prompted; writing the configuration does not grant trust. See [provider setup and limits](docs/INTEGRATIONS.md).
+Regular ChatGPT tracking uses the packaged Windows app’s response controls. Hidden chats, unrecognized labels and UI changes can make detection unavailable. Codex also uses local task records independently of hooks. **Settings → Save status report** shows both response states and whether a work hook has been received this run. For a two-task verification walkthrough, see [provider setup and limits](docs/INTEGRATIONS.md#openai-desktop-and-codex-cli).
 
 Windows may display a SmartScreen warning until project releases are Authenticode-signed.
 
@@ -197,7 +200,7 @@ The x64 build script runs the executable's self-test before reporting success. C
 Build the setup executable after compiling AgentLatch:
 
 ```powershell
-.\scripts\build-installer.ps1 -Executable .\build-x64\Release\AgentLatch.exe -Version 0.7.0
+.\scripts\build-installer.ps1 -Executable .\build-x64\Release\AgentLatch.exe -Version 0.7.1
 ```
 
 ## Design principles

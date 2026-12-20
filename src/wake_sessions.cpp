@@ -167,6 +167,26 @@ bool RunWakeSessionSelfTests() {
     if (grace.Update(Provider::Codex, open, false, false, 2000) != 602000 ||
         grace.Update(provider, tasks, false, false, 923000) != 1522000) { return false; }
 
+    // The combined Windows app can have both activities at once. A stop,
+    // release timer or mode switch for one must not release the other.
+    constexpr Provider chat = Provider::ChatGPT;
+    if (ProviderFromString(ProviderKey(chat)) != chat || ProviderFromString(L"ChatGPT") != chat ||
+        ProviderFromString(L"openai") != Provider::Codex) { return false; }
+    AgentRestartGrace shared_app;
+    shared_app.Update(chat, tasks, true, true, 1000);
+    shared_app.Update(Provider::Codex, tasks, true, true, 1000);
+    if (shared_app.Update(chat, tasks, false, false, 2000) != 602000 ||
+        shared_app.Update(Provider::Codex, DetectionMode::Off, true, false, 3000) != 0 ||
+        shared_app.Update(chat, tasks, false, false, 4000) != 602000) { return false; }
+    LatchRegistry concurrent;
+    concurrent.Upsert(L"detector:chatgpt", chat, LatchKind::Detector, L"ChatGPT", L"", 1000, 30000);
+    concurrent.Upsert(L"detector:codex", Provider::Codex, LatchKind::Detector, L"Codex", L"", 1000, 0);
+    if (concurrent.Expire(30999) || !concurrent.Expire(31000) || concurrent.HasAutomaticWork(chat) ||
+        !concurrent.HasAutomaticWork(Provider::Codex)) { return false; }
+    concurrent.Upsert(L"detector:chatgpt", chat, LatchKind::Detector, L"ChatGPT", L"", 32000, 0);
+    if (!concurrent.RemoveAutomaticByProvider(Provider::Codex) || concurrent.Size() != 1 ||
+        !concurrent.HasAutomaticWork(chat)) { return false; }
+
     // Independent detector/hook delays do not change restart or manual policy.
     Settings delays;
     delays.SetProviderDelay(provider, 900);

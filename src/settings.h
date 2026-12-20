@@ -30,6 +30,7 @@ struct Settings {
     DetectionMode cursor_mode{DetectionMode::Tasks};
     DetectionMode opencode_mode{DetectionMode::Tasks};
     DetectionMode gemini_mode{DetectionMode::Tasks};
+    DetectionMode chatgpt_mode{DetectionMode::Tasks};
     DWORD activity_grace_seconds{180};
     bool codex_integration_expected{false};
     bool codex_hook_seen{false};

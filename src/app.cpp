@@ -205,14 +205,10 @@ std::wstring DetectorLatchLabel(const DetectionResult& result, DetectionMode mod
     if (mode == DetectionMode::Tasks && result.process_activity_observed && result.active_task_instances == 0) {
         return std::wstring(ProviderShortName(result.provider)) + L" · process activity";
     }
+    if (mode == DetectionMode::Tasks && result.provider == Provider::ChatGPT) {
+        return result.active_task_instances > 1 ? L"ChatGPT responses" : L"ChatGPT response";
+    }
     if (mode == DetectionMode::Tasks && result.provider == Provider::Codex) {
-        if (result.activity_detail.find(L"ChatGPT response") != std::wstring::npos &&
-            result.activity_detail.find(L"Codex task") != std::wstring::npos) {
-            return L"OpenAI work";
-        }
-        if (result.activity_detail == L"ChatGPT is responding") {
-            return L"ChatGPT response";
-        }
         if (result.activity_detail == L"OpenAI is responding") {
             return L"OpenAI response";
         }
@@ -267,7 +263,8 @@ bool AgentLatchApp::Initialize(bool show_window) {
         L" claude=" + std::to_wstring(static_cast<DWORD>(settings_.claude_mode)) +
         L" cursor=" + std::to_wstring(static_cast<DWORD>(settings_.cursor_mode)) +
         L" opencode=" + std::to_wstring(static_cast<DWORD>(settings_.opencode_mode)) +
-        L" gemini=" + std::to_wstring(static_cast<DWORD>(settings_.gemini_mode)));
+        L" gemini=" + std::to_wstring(static_cast<DWORD>(settings_.gemini_mode)) +
+        L" chatgpt=" + std::to_wstring(static_cast<DWORD>(settings_.chatgpt_mode)));
     manual_.Restore(settings_.manual_keep_awake, settings_.manual_end_utc_milliseconds,
                     GetTickCount64(), UtcMilliseconds());
     if (settings_.manual_keep_awake && !manual_.Active()) {
@@ -441,12 +438,15 @@ DashboardState AgentLatchApp::DashboardSnapshot() const {
     return state;
 }
 
-void AgentLatchApp::RefreshDiagnostics(DashboardPage page) {
+void AgentLatchApp::RefreshDiagnostics(DashboardPage page, bool query_trust) {
     // Disk and Event Log reads never run in the timer / hook message path.
     // Workers own only their inputs. Results are collected by the UI thread.
     try {
         if (page == DashboardPage::Health && !checking_health_.Running()) {
-            checking_health_.Start(CheckIntegrationHealth);
+            // Only an explicit Run check may launch the bundled Codex query.
+            // Keep the previous trust result on navigation until rechecked.
+            if (health_ && !query_trust) { return; }
+            checking_health_.Start([query_trust] { return CheckIntegrationHealth(query_trust); });
         } else if (page == DashboardPage::History && !reading_history_.Running()) {
             reading_history_.Start([path = diagnostics_.Path()] { return ReadSleepHistory(path); });
         } else { return; }
@@ -465,9 +465,12 @@ void AgentLatchApp::CollectDiagnostics() {
 }
 
 void AgentLatchApp::NoteSignal(Provider provider, const wchar_t* source) {
-    if (provider < Provider::Codex || provider > Provider::GeminiCli) { return; }
+    if (provider < Provider::Codex || provider > Provider::ChatGPT) { return; }
     auto& signal = signals_[static_cast<std::size_t>(provider) - 1];
-    if (source) { signal.last_detection = std::wstring(source) + L" " + LocalClock(); }
+    if (source) {
+        signal.last_detection = std::wstring(source) + L" " + LocalClock();
+        if (std::wstring_view(source) != L"Open") { signal.detected_work = true; }
+    }
     else { signal.last_hook = LocalClock(); }
 }
 
@@ -479,6 +482,7 @@ StatusReportState AgentLatchApp::StatusSnapshot() const {
     state.display_request_set = power_request_.IsDisplayRequired();
     state.captured_utc_ms = UtcMilliseconds();
     state.composer = detector_.ComposerSnapshot();
+    state.chatgpt_composer = detector_.ChatGPTSnapshot();
     return state;
 }
 
@@ -613,7 +617,7 @@ void AgentLatchApp::UpdateDetectorLatches() {
         if (should_latch) {
             const bool task_mode = mode == DetectionMode::Tasks;
             if (!task_mode || !result.in_grace_period) {
-                NoteSignal(result.provider, !task_mode ? L"Open" :
+                NoteSignal(result.provider, !task_mode ? L"Open" : result.provider == Provider::ChatGPT ? L"Reply" :
                     result.active_task_instances ? L"Task" : L"Process");
             }
             const unsigned int instance_count = DetectorLatchInstanceCount(result, mode);
@@ -666,7 +670,8 @@ void AgentLatchApp::ReconcilePowerState() {
     const bool active = latches_.IsActive();
     const std::vector<Latch> snapshot = latches_.Snapshot();
     const std::wstring latch_detail = LatchDiagnosticDetail(snapshot);
-    if (latch_detail != last_latch_diagnostic_) {
+    const ULONGLONG sample_time = GetTickCount64();
+    if (latch_detail != last_latch_diagnostic_ || sample_time >= next_power_sample_) {
         diagnostics_.Write(L"latch_state", latch_detail);
         last_latch_diagnostic_ = latch_detail;
     }
@@ -690,7 +695,6 @@ void AgentLatchApp::ReconcilePowerState() {
     const std::wstring power_diagnostic = power_detail.str();
     // An unchanged overnight request may outlive both rotating diagnostics
     // files. Leave a fresh observation for History, not a synthetic transition.
-    const ULONGLONG sample_time = GetTickCount64();
     if (power_diagnostic != last_power_diagnostic_ || sample_time >= next_power_sample_) {
         diagnostics_.Write(
             protection_failed_ ? L"power_request_failed"
@@ -744,6 +748,7 @@ bool AgentLatchApp::ProcessIpcMessage(const std::wstring& message) {
             for (const auto& latch : latches_.Snapshot()) {
                 if (latch.provider == Provider::ClaudeCode && latch.kind == LatchKind::Hook) { active = true; }
             }
+            if (active) { signals_[static_cast<std::size_t>(Provider::ClaudeCode) - 1].hook_activity = true; }
             // Arm restart grace on the first acquisition and reconcile the
             // last release. Tool bursts need no additional history scans.
             presence_changed = previously_active != active;
@@ -869,6 +874,9 @@ bool AgentLatchApp::ProcessIpcMessage(const std::wstring& message) {
         false,
         turn_id);
     if (kind == LatchKind::Hook) {
+        if (provider >= Provider::Codex && provider <= Provider::GeminiCli) {
+            signals_[static_cast<std::size_t>(provider) - 1].hook_activity = true;
+        }
         latches_.Remove(L"hook-settle:" + std::wstring(ProviderKey(provider)));
     }
     Tick(false);
@@ -878,7 +886,7 @@ bool AgentLatchApp::ProcessIpcMessage(const std::wstring& message) {
 void AgentLatchApp::ExecuteAction(UiAction action) {
     switch (action) {
         case UiAction::CheckHealth:
-            RefreshDiagnostics(DashboardPage::Health);
+            RefreshDiagnostics(DashboardPage::Health, true);
             return;
         case UiAction::RefreshHistory:
             RefreshDiagnostics(DashboardPage::History);

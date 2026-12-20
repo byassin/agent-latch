@@ -1,6 +1,6 @@
 # Local status reports
 
-AgentLatch 0.7.0 adds per-agent release settings and the OpenAI composer state to schema 1. Readers should accept additional fields and tolerate missing fields in older reports.
+AgentLatch 0.7.1 adds a `chatgpt` provider and current-run hook activity to schema 1. Match providers by key, not position. Readers should accept additional fields and tolerate missing fields in older reports.
 
 Settings has **Save status report…**, using a native Save dialog. Choose a `.json` filename in an existing writable folder. The GUI asks before replacing an existing file. A sibling temporary file and final rename prevent a failed write from truncating the previous report. Cancel does nothing; no file is uploaded or opened automatically.
 
@@ -20,9 +20,9 @@ The folder must exist. Use an ordinary absolute filesystem path ending in `.json
 - `power`: actual handle availability, system/display request flags and native error codes. A request may remain set if Windows failed to clear it; do not infer actual flags from the requested setting alone.
 - `preferences`: display behavior, sign-in startup, notifications and the global detector `release_delay_seconds` (180 by default).
 - `manual`: active state, until-Windows-restart choice and rounded-up remaining seconds for a timed session. Zero remaining seconds is not a duration estimate for agents.
-- `providers`: fixed provider keys, configured mode and aggregate source/instance/grace counts. Codex and Claude additionally expose `hook_expected` (managed integration expected) and `hook_seen` (historical signal, reset when the managed command changes). Neither proves current end-to-end delivery.
-- For `codex`, `claude`, `cursor`, `opencode` and `gemini`, `release_delay_seconds` is the effective delay after detected activity, `hook_delay_seconds` is the settling delay after the last lifecycle hook ends, and `delay_overridden` is true only for an explicit per-agent choice. These describe policy even when tracking is off or a provider has no managed hook. `manual` and `external` do not have these fields.
-- Codex also reports `composer_state`: `disabled` (not in Tasks), `unavailable` (no fresh recognized indicator), `idle`, or `responding`. This describes only the recognized app control, not background tasks or whether a hook is trusted. No button name or document title is exported.
+- `providers`: fixed provider keys, configured mode and aggregate source/instance/grace counts. Codex and Claude additionally expose `hook_expected` (managed integration expected) and `hook_seen` (historical signal, reset when the managed command changes). Neither proves current end-to-end delivery. `hook_activity_this_run` means a work hook contributed activity in Tasks mode since this monitor started. It is not a trust decision or a statement that work is still active.
+- For `codex`, `chatgpt`, `claude`, `cursor`, `opencode` and `gemini`, `release_delay_seconds` is the effective delay after detected activity, `hook_delay_seconds` is the settling delay after the last lifecycle hook ends, and `delay_overridden` is true only for an explicit per-agent choice. These describe policy even when tracking is off or a provider has no managed hook. `manual` and `external` do not have these fields.
+- Codex and ChatGPT independently report `composer_state`: `disabled` (not in Tasks), `unavailable` (no fresh recognized indicator), `idle`, or `responding`. This describes only the recognized app control, not background tasks or whether a hook is trusted. No button name or document title is exported.
 - Provider totals group all matching leases; the separate `manual` object describes only the built-in override, not custom external leases tagged with the manual source key.
 - `limitations`: explicit reminder that this is a snapshot, not effective Windows policy or overnight qualification.
 

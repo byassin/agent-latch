@@ -6,14 +6,14 @@ AgentLatch gives every provider one of three modes:
 2. **Open** latches whenever the selected app or CLI process exists.
 3. **Off** ignores that provider and releases its automatic latches.
 
-Desktop Electron processes perform background work even when no agent is running, so AgentLatch deliberately does not use their CPU or I/O as evidence of a task. The unified OpenAI app uses its primary composer response state for ChatGPT and its local task start/complete lifecycle stream for Codex. Claude Code, Cursor, and Google Antigravity use lifecycle hooks in **Tasks** mode. CLI-only processes retain activity detection as a fallback. Every path feeds the same latch registry. Distinct lifecycle identities are counted independently. An explicitly identified ChatGPT response counts alongside active Codex tasks; otherwise overlapping responses are deduplicated.
+The unified OpenAI app has two independent rows. **Codex** uses task records, lifecycle hooks and recognized response controls. **ChatGPT** uses regular chat controls, never Codex files or CLI activity. On upgrade, ChatGPT inherits the prior Codex mode and delay if no ChatGPT preference is present. Both **While open** rows can see the same desktop app. CPU/I/O from an Electron shell is never evidence of a task.
 
 ## Check an integration
 
-1. Open **Health**. The first check runs in the background when you enter the tab. Use **Run check** after changing a configuration. This is a local read-only check: no shell commands, test prompts or wake requests.
-2. Check the provider status. **Configured** means the expected commands match the running executable in a supported user file. It does not prove the agent trusts those commands, has reloaded them or is delivering events. **Built-in** on OpenCode means process detection, not a hook installation.
-3. Check the times alongside the status. **Hook** records an incoming lifecycle signal; **Task**, **Process** or **Open** is a separate detection. These times reset when AgentLatch restarts. **No signal yet** is normal before activity. **Tracking off** means that agent's automatic protection is disabled.
-4. To verify actual delivery, select **Tasks only** on **Agents**, run a normal task in that provider and compare **Health** with **Overview**. A fresh hook time does not itself mean the task is still active. For ChatGPT/Codex desktop, detection can work without a hook. In the Codex CLI, review and approve only trusted commands when required.
+1. Open **Health** to check the local hook files. **Run check** also asks the packaged Codex runtime for the approval status of matching AgentLatch commands when the desktop app is open. It never issues a prompt, grants approval, invokes a hook or requests wake protection.
+2. **Configured** means local entries match. **Trusted** means Codex reports them approved. **Awaiting approval** means at least one entry needs review. If trust is unavailable, open the desktop app and try again. **Built-in** is normal for ChatGPT and OpenCode.
+3. Check the times alongside the status. **Hook** records an incoming lifecycle signal; **Task**, **Reply**, **Process** or **Open** is a separate detection. These times reset when AgentLatch restarts. **No signal yet** is normal before activity. **Tracking off** means that agent's automatic protection is disabled.
+4. **Verified working** means AgentLatch has observed work from that integration since startup: a work hook, a recognized ChatGPT reply or OpenCode activity. A Codex task detected from its files is not proof of hook delivery. The status is not a guarantee about future tasks or every event.
 
 The check looks for the expected 9 Codex, 15 Claude Code, 8 Cursor and 3 Antigravity events. **Incomplete** can mean a stale command, mismatched arguments, a duplicate or a missing event. For **Missing** or **Incomplete**, repair only integrations you use, then restart the affected agent session. **Disabled** means a supported configuration flag blocks hooks. For **Check file** or **Check path**, check access, JSON and the installation path. Only local, non-linked, non-offline user files up to 2 MiB are checked. For **Custom home**, review the provider's active profile: the check does not follow a nonstandard `CODEX_HOME` or `CLAUDE_CONFIG_DIR`.
 
@@ -55,19 +55,26 @@ The setup executable and repair script both:
 
 The Windows uninstaller uses the recorded integration root. If the marker is missing or malformed it skips hook cleanup; use the explicit removal command above with the intended configuration root.
 
-Restart active agent sessions after changing hooks so they reload their configuration. The unified OpenAI desktop app requires none of these hook steps; its native response and Codex lifecycle detection work immediately.
+Restart affected agent sessions after changing hooks. ChatGPT response tracking and native Codex lifecycle detection do not depend on those hooks.
 
 ## OpenAI desktop and Codex CLI
 
 Configuration: `%USERPROFILE%\.codex\hooks.json`
 
-In Tasks mode the response probe samples only the packaged `OpenAI.Codex` app. It recognizes both the original primary Send/Stop button and the newer composer style. A Document named ChatGPT or Codex identifies the surface; a different, nonempty title with the new signature and a known action is treated as **OpenAI response**. Titles are not stored. Some localized commands can be learned on a known surface. If no supported indicator is exposed, the status report shows `unavailable`. This method cannot guarantee coverage of every hidden/background chat. Off and While open do not request UI or history scans.
+In **Tasks only**, AgentLatch checks the packaged `OpenAI.Codex` app for recognized Send/Stop controls, including the newer neutral Stop button. A supported composer label (for example, **Ask ChatGPT** or **Work with Codex**) or product document can distinguish regular chat from Codex. A titled but unidentified response is a Codex fallback, never a second ChatGPT latch. No conversation text is needed. A hidden chat, unrecognized language, UI change or stale sample can result in `unavailable`.
 
-In Tasks mode, desktop lifecycle discovery runs on a five-second schedule; watched files are sampled on normal monitor ticks. `task_started` / `turn_started` activate a file. `task_complete`, `turn_complete` or `turn_aborted` finish it. A known ChatGPT response can add one to the active count; anonymous or Codex responses only add a reason when no lifecycle task is active. Use **While open** or a manual override when a long, unattended task has no reliable local indicator.
+Codex lifecycle discovery runs every five seconds; watched files are sampled on normal monitor ticks. `task_started` / `turn_started` activate a file. `task_complete`, `turn_complete` or `turn_aborted` finish it. A recognized ChatGPT reply can stay active as Codex enters release grace, and vice versa. Use **While open** or manual protection for unattended work without a reliable local indicator.
 
 Codex desktop app servers, execution servers, and sandbox helpers are presence-only even when their executable is installed under `%LOCALAPPDATA%\OpenAI\Codex\bin` rather than inside the Windows app package. Ownership is followed through intermediary processes so descendant helpers cannot renew task protection from background CPU or I/O. A separate standalone Codex CLI retains conservative process-activity detection.
 
 Local Codex hooks cover session start/end, prompts, tools, subagent start/stop, Stop and Interrupt. Prompt turn IDs protect a newer turn against a late interruption. Ending the whole session clears its orphan worker hooks. Interrupt and SessionEnd use three-second timeouts. Review configured commands when Codex asks for trust; local command hooks do not cover cloud orchestration. The installer uses a bare command for plain Windows paths or a quoted path through `cmd.exe` for spaces. Paths with shell expansion characters may require relocating the installation.
+
+### Verify both sources
+
+1. In Codex **Settings → Hooks**, inspect the AgentLatch commands ending in `--hook codex`. Approve only entries you trust. In the Codex CLI, use `/hooks`; it is not a chat prompt. [OpenAI’s hook review guide](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks) explains why modified commands may require fresh approval. AgentLatch preserves matching definitions in place on upgrades.
+2. Select **Tasks only** for both agents and choose different delays, such as 30 seconds for ChatGPT and 1 minute for Codex. Run **Health → Run check**, then start a fresh Codex task. Look for a new **Hook** time and **Verified working**, not just a task row.
+3. While it runs, open a regular chat in the Windows app. Keep the reply visible long enough for a scan. **Overview** should show separate sources. When the reply finishes, its row should count down and disappear while Codex remains protected. Repeat in the other order to check both release paths.
+4. For troubleshooting, save a [status report](STATUS-REPORT.md). Compare `codex` and `chatgpt` by key. `hook_activity_this_run` distinguishes a recent monitor run from an old saved `hook_seen` marker. An idle or unavailable composer does not invalidate a running background Codex task.
 
 AgentLatch accepts Codex hook JSON on standard input:
 
@@ -152,7 +159,7 @@ Use each agent's **Release delay** in **Tasks only** mode:
 | **Default** | **Default release delay** (3 min initially) | 5 sec |
 | **30 sec**, **1 min**, **3 min**, **5 min**, **10 min**, **30 min** | Selected interval | Selected interval |
 
-For example, give OpenAI a 30-second delay for brief chats and Claude a five-minute delay between tool runs. ChatGPT and Codex share one OpenAI setting. A change adjusts an existing countdown from the original activity or completion time; a shorter interval may end it immediately. Fresh work can start another countdown. Choosing **Default** restores both source-specific defaults. These delays do not limit running tasks, change **While open** behavior or shorten restart, manual or external leases.
+For example, give ChatGPT a 30-second delay for brief chats and Claude a five-minute delay between tool runs. Codex has its own delay. A change adjusts an existing countdown from the original activity or completion time; a shorter interval may end it immediately. Fresh work can start another countdown. Choosing **Default** restores both source-specific defaults. These delays do not limit running tasks, change **While open** behavior or shorten restart, manual or external leases.
 
 - Native detector state is refreshed every two seconds; Codex lifecycle files are rediscovered every five seconds.
 - Detector activity retains a 180-second safety grace by default while the provider remains open. A protected provider disappearing, including during a release countdown, receives a separate fixed ten-minute restart grace in Open mode, or Tasks mode if protected work was just observed. Both intentional closes and updates receive this bounded grace. A returning process clears it; repeated missing-process scans do not extend it. Switching a provider **Off** cancels its automatic protection immediately.

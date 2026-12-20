@@ -27,7 +27,8 @@ constexpr std::array preferences{
     Preference{Provider::ClaudeCode, L"ModeClaude", L"DetectClaude", L"ActivityGraceSecondsClaude"},
     Preference{Provider::Cursor, L"ModeCursor", L"DetectCursor", L"ActivityGraceSecondsCursor"},
     Preference{Provider::OpenCode, L"ModeOpenCode", L"DetectOpenCode", L"ActivityGraceSecondsOpenCode"},
-    Preference{Provider::GeminiCli, L"ModeGemini", L"DetectGemini", L"ActivityGraceSecondsGemini"}};
+    Preference{Provider::GeminiCli, L"ModeGemini", L"DetectGemini", L"ActivityGraceSecondsGemini"},
+    Preference{Provider::ChatGPT, L"ModeChatGPT", L"DetectChatGPT", L"ActivityGraceSecondsChatGPT"}};
 
 bool IsDelay(DWORD value) {
     return value >= Settings::kMinimumDelay && value <= Settings::kMaximumDelay;
@@ -77,11 +78,30 @@ bool WriteDword(HKEY key, const wchar_t* name, DWORD value) {
                key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value)) == ERROR_SUCCESS;
 }
 
-bool SaveDelay(const wchar_t* name, DWORD value) {
+// 0.7.0 had a single Codex / ChatGPT row. Split each saved choice once.
+// Read directly from HKCU here: a caller saving just one setting can have
+// an older snapshot. Never replace an explicit choice (including zero).
+bool SeedChatSettings(HKEY key) {
+    bool valid = true;
+    DWORD mode = 0, delay = 0;
+    const bool has_mode = TryReadDword(key, L"ModeChatGPT", &mode, &valid) &&
+        mode <= static_cast<DWORD>(DetectionMode::Open);
+    const bool has_delay = TryReadDword(key, L"ActivityGraceSecondsChatGPT", &delay, &valid) &&
+        (delay == Settings::kInheritDelay || IsDelay(delay));
+    if (!valid || (has_mode && has_delay)) { return valid; }
+    const DetectionMode codex = ReadDetectionMode(key, L"ModeCodex", L"DetectCodex", DetectionMode::Tasks, &valid);
+    const DetectionMode chat = ReadDetectionMode(key, L"ModeChatGPT", L"DetectChatGPT", codex, &valid);
+    const DWORD inherited = ReadDword(key, L"ActivityGraceSecondsCodex", Settings::kInheritDelay, &valid);
+    return valid &&
+        (has_mode || WriteDword(key, L"ModeChatGPT", static_cast<DWORD>(chat))) &&
+        (has_delay || WriteDword(key, L"ActivityGraceSecondsChatGPT", IsDelay(inherited) ? inherited : Settings::kInheritDelay));
+}
+
+bool SaveDelay(const wchar_t* name, DWORD value, bool split_codex = false) {
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, REG_OPTION_NON_VOLATILE,
-                        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) { return false; }
-    const bool saved = WriteDword(key, name, value);
+                        KEY_SET_VALUE | KEY_QUERY_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) { return false; }
+    const bool saved = (!split_codex || SeedChatSettings(key)) && WriteDword(key, name, value);
     RegCloseKey(key);
     return saved;
 }
@@ -129,9 +149,12 @@ bool LoadSettings(Settings& target, RegistryQuery query = RegQueryValueExW) {
         ReadDword(key, kDefaultDelayValue, snapshot.activity_grace_seconds, &valid, query),
         Settings::kMinimumDelay, Settings::kMaximumDelay);
     for (const auto& item : preferences) {
+        const bool chat = item.provider == Provider::ChatGPT;
         snapshot.SetProviderMode(item.provider, ReadDetectionMode(key, item.mode, item.legacy,
-            snapshot.ProviderMode(item.provider), &valid, query));
-        snapshot.SetProviderDelay(item.provider, ReadDword(key, item.delay, Settings::kInheritDelay, &valid, query));
+            chat ? snapshot.codex_mode : snapshot.ProviderMode(item.provider), &valid, query));
+        const auto fallback = chat ? snapshot.ProviderDelayOverride(Provider::Codex) : Settings::kInheritDelay;
+        const DWORD value = ReadDword(key, item.delay, fallback, &valid, query);
+        snapshot.SetProviderDelay(item.provider, value == Settings::kInheritDelay || IsDelay(value) ? value : fallback);
     }
     snapshot.codex_integration_expected = ReadDword(key, L"IntegrationExpectedCodex", 0, &valid, query) != 0;
     snapshot.codex_hook_seen = ReadDword(key, L"HookSeenCodex", 0, &valid, query) != 0;
@@ -150,7 +173,8 @@ bool SameSettings(const Settings& left, const Settings& right) {
     return left.appearance == right.appearance && left.keep_display_on == right.keep_display_on &&
         left.notifications == right.notifications && left.manual_keep_awake == right.manual_keep_awake &&
         left.manual_end_utc_milliseconds == right.manual_end_utc_milliseconds &&
-        left.codex_mode == right.codex_mode && left.claude_mode == right.claude_mode &&
+        left.codex_mode == right.codex_mode && left.chatgpt_mode == right.chatgpt_mode &&
+        left.claude_mode == right.claude_mode &&
         left.cursor_mode == right.cursor_mode && left.opencode_mode == right.opencode_mode &&
         left.gemini_mode == right.gemini_mode && left.activity_grace_seconds == right.activity_grace_seconds &&
         left.codex_integration_expected == right.codex_integration_expected && left.codex_hook_seen == right.codex_hook_seen &&
@@ -167,6 +191,40 @@ bool RunTrackingModeSettingsTests(HKEY test_root) {
     // Only the production Load/Save calls exercise redirected HKCU.
     if (test_root == nullptr || test_root == HKEY_CURRENT_USER) { return false; }
     bool success = true;
+    for (const auto old : {DetectionMode::Off, DetectionMode::Open, DetectionMode::Tasks}) {
+        HKEY seed = nullptr;
+        if (RegCreateKeyExW(test_root, kSettingsKey, 0, nullptr, REG_OPTION_NON_VOLATILE,
+            KEY_ALL_ACCESS, nullptr, &seed, nullptr) != ERROR_SUCCESS) { return false; }
+        success = WriteDword(seed, L"ModeCodex", static_cast<DWORD>(old)) &&
+            WriteDword(seed, L"ActivityGraceSecondsCodex", 75) && success;
+        RegCloseKey(seed);
+        Settings split;
+        success = split.Load() && split.chatgpt_mode == old && split.codex_mode == old &&
+            split.EffectiveDelay(Provider::ChatGPT) == 75 && split.UseProcessActivityFallback(Provider::ChatGPT) &&
+            split.SaveProviderMode(Provider::Codex, NextDetectionMode(old)) &&
+            split.SaveProviderDelay(Provider::Codex, 600) && split.Load() &&
+            split.chatgpt_mode == old && split.EffectiveDelay(Provider::ChatGPT) == 75 &&
+            split.SaveProviderMode(Provider::ChatGPT, DetectionMode::Off) &&
+            split.SaveProviderDelay(Provider::ChatGPT, Settings::kInheritDelay) &&
+            split.Load() && split.codex_mode == NextDetectionMode(old) &&
+            split.chatgpt_mode == DetectionMode::Off && split.ProviderDelayOverride(Provider::ChatGPT) == 0 &&
+            split.EffectiveDelay(Provider::Codex) == 600 && success;
+        success = RegDeleteTreeW(test_root, kSettingsKey) == ERROR_SUCCESS && success;
+    }
+    // A first save before any Load must also freeze the old combined policy.
+    for (const bool mode_first : {false, true}) {
+        HKEY seed = nullptr;
+        if (RegCreateKeyExW(test_root, kSettingsKey, 0, nullptr, REG_OPTION_NON_VOLATILE,
+            KEY_ALL_ACCESS, nullptr, &seed, nullptr) != ERROR_SUCCESS) { return false; }
+        success = WriteDword(seed, L"DetectCodex", 0) && WriteDword(seed, L"ActivityGraceSecondsCodex", 900) && success;
+        RegCloseKey(seed);
+        Settings separate;
+        success = (mode_first ? separate.SaveProviderMode(Provider::Codex, DetectionMode::Open)
+                              : separate.SaveProviderDelay(Provider::Codex, 60)) &&
+            separate.Load() && separate.chatgpt_mode == DetectionMode::Off &&
+            separate.ProviderDelayOverride(Provider::ChatGPT) == 900 && success;
+        success = RegDeleteTreeW(test_root, kSettingsKey) == ERROR_SUCCESS && success;
+    }
     // Rotate mixed values so every provider round-trips Off, Tasks and Open.
     for (std::size_t rotation = 0; rotation < 3; ++rotation) {
         Settings saved;
@@ -278,7 +336,17 @@ bool RunTrackingModeSettingsTests(HKEY test_root) {
 
 }  // namespace
 
-bool Settings::Load() { return LoadSettings(*this); }
+bool Settings::Load() {
+    if (!LoadSettings(*this)) { return false; }
+    // Preserve read-only startup on a locked profile. Individual Codex
+    // writes retry the split before changing either old shared setting.
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+        SeedChatSettings(key);
+        RegCloseKey(key);
+    }
+    return true;
+}
 
 DWORD Settings::ProviderDelayOverride(Provider provider) const {
     const auto index = static_cast<std::size_t>(provider);
@@ -312,7 +380,7 @@ bool Settings::SaveProviderDelay(Provider provider, DWORD seconds) {
     const auto item = std::find_if(preferences.begin(), preferences.end(),
         [provider](const Preference& entry) { return entry.provider == provider; });
     if (item == preferences.end() || (seconds != kInheritDelay && !IsDelay(seconds)) ||
-        !SaveDelay(item->delay, seconds)) { return false; }
+        !SaveDelay(item->delay, seconds, provider == Provider::Codex)) { return false; }
     SetProviderDelay(provider, seconds);
     return true;
 }
@@ -323,8 +391,9 @@ bool Settings::SaveProviderMode(Provider provider, DetectionMode mode) {
     if (item == preferences.end() || mode > DetectionMode::Open) { return false; }
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, REG_OPTION_NON_VOLATILE,
-                        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) { return false; }
-    const bool saved = WriteDword(key, item->mode, static_cast<DWORD>(mode));
+                        KEY_SET_VALUE | KEY_QUERY_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) { return false; }
+    const bool saved = (provider != Provider::Codex || SeedChatSettings(key)) &&
+        WriteDword(key, item->mode, static_cast<DWORD>(mode));
     if (saved) {
         // The Mode value is authoritative; the v0.1 compatibility flag is best-effort.
         WriteDword(key, item->legacy, mode == DetectionMode::Off ? 0u : 1u);
@@ -552,6 +621,8 @@ DetectionMode Settings::ProviderMode(Provider provider) const {
             return opencode_mode;
         case Provider::GeminiCli:
             return gemini_mode;
+        case Provider::ChatGPT:
+            return chatgpt_mode;
         case Provider::Manual:
         case Provider::External:
             return DetectionMode::Open;
@@ -575,6 +646,9 @@ void Settings::SetProviderMode(Provider provider, DetectionMode mode) {
             break;
         case Provider::GeminiCli:
             gemini_mode = mode;
+            break;
+        case Provider::ChatGPT:
+            chatgpt_mode = mode;
             break;
         case Provider::Manual:
         case Provider::External:

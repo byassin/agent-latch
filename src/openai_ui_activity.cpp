@@ -84,9 +84,35 @@ std::wstring ReadElementClassName(IUIAutomationElement* element) {
     return TakeBstr(value);
 }
 
-std::wstring ReadNearestDocumentName(
-    IUIAutomationElement* element,
+OpenAISurface ReadComposerEditor(
+    IUIAutomationElement* body,
     IUIAutomationTreeWalker* walker) {
+    // Only the associated editor's accessible label, never its Value, text
+    // pattern, or a page-wide search that might pick up a different pane.
+    // Chromium exposes the layout container only in the raw tree. FindFirst
+    // on this element's control view can return no children even when visible.
+    IUIAutomationElement* child = nullptr;
+    walker->GetFirstChildElement(body, &child);
+    while (child) {
+        CONTROLTYPEID type = 0;
+        if (SUCCEEDED(child->get_CurrentControlType(&type)) && type == UIA_EditControlTypeId &&
+            HasClassToken(ReadElementClassName(child), L"ProseMirror")) {
+            const OpenAISurface surface = OpenAIEditorSurface(ReadElementName(child));
+            child->Release();
+            return surface;
+        }
+        IUIAutomationElement* next = nullptr;
+        walker->GetNextSiblingElement(child, &next);
+        child->Release();
+        child = next;
+    }
+    return OpenAISurface::Unknown;
+}
+
+void ReadComposerContext(
+    IUIAutomationElement* element,
+    IUIAutomationTreeWalker* walker,
+    OpenAIComposerObservation* observation) {
     IUIAutomationElement* current = element;
     current->AddRef();
     for (unsigned int depth = 0; depth < 64; ++depth) {
@@ -95,18 +121,29 @@ std::wstring ReadNearestDocumentName(
         current->Release();
         current = parent;
         if (FAILED(parent_result) || current == nullptr) {
-            return {};
+            return;
         }
         CONTROLTYPEID control_type = 0;
         if (SUCCEEDED(current->get_CurrentControlType(&control_type)) &&
             control_type == UIA_DocumentControlTypeId) {
             const std::wstring name = ReadElementName(current);
+            // Keep only product markers, not arbitrary document names.
+            if (!name.empty()) {
+                observation->document_name = SurfaceFromDocumentName(name) == OpenAISurface::Unknown
+                                                 ? L"Other" : name;
+            }
             current->Release();
-            return name;
+            return;
+        }
+        if (depth == 0 || ReadElementClassName(current).find(L"ComposerLayoutBody-") != std::wstring::npos) {
+            observation->editor_surface = ReadComposerEditor(current, walker);
+            if (observation->editor_surface != OpenAISurface::Unknown) {
+                current->Release();
+                return;
+            }
         }
     }
     current->Release();
-    return {};
 }
 
 bool ReadComposerObservation(
@@ -121,7 +158,7 @@ bool ReadComposerObservation(
         return false;
     }
     observation->name = ReadElementName(element);
-    observation->document_name = ReadNearestDocumentName(element, walker);
+    ReadComposerContext(element, walker, observation);
     BOOL enabled = FALSE;
     BOOL offscreen = FALSE;
     if (FAILED(element->get_CurrentIsEnabled(&enabled))) {
@@ -161,8 +198,22 @@ std::vector<HWND> FindTargetWindows(const std::vector<DWORD>& process_ids) {
 bool IsOpenAIComposerClass(const std::wstring& class_name) {
     return HasClassToken(class_name, L"size-token-button-composer") &&
            (HasClassToken(class_name, L"bg-primary-solid") ||
+            (HasClassToken(class_name, L"bg-neutral-solid") &&
+             HasClassToken(class_name, L"text-neutral-solid")) ||
             (HasClassToken(class_name, L"bg-composer-primary") &&
              HasClassToken(class_name, L"text-composer-primary")));
+}
+
+OpenAISurface OpenAIEditorSurface(const std::wstring& editor_label) {
+    if (EqualsInsensitive(editor_label, L"Work with Codex") ||
+        EqualsInsensitive(editor_label, L"Ask Codex to do anything")) {
+        return OpenAISurface::Codex;
+    }
+    if (EqualsInsensitive(editor_label, L"Ask ChatGPT") ||
+        EqualsInsensitive(editor_label, L"Work with ChatGPT")) {
+        return OpenAISurface::ChatGPT;
+    }
+    return OpenAISurface::Unknown;
 }
 
 std::vector<DWORD> NormalizeOpenAITargets(std::vector<DWORD> process_ids) {
@@ -172,24 +223,54 @@ std::vector<DWORD> NormalizeOpenAITargets(std::vector<DWORD> process_ids) {
     return process_ids;
 }
 
-OpenAIMergedActivity MergeOpenAIActivity(
+void OpenAIComposerSet::Add(const OpenAIActivitySnapshot& candidate) {
+    if (candidate.state == OpenAIResponseState::Unknown || candidate.surface == OpenAISurface::Unknown) {
+        return;
+    }
+    auto& slot = candidate.surface == OpenAISurface::ChatGPT ? chatgpt : codex;
+    if (candidate.state == OpenAIResponseState::Responding) {
+        // An unclassified response is only a fallback, not another task.
+        if (slot.state == OpenAIResponseState::Responding) {
+            if (candidate.surface == OpenAISurface::Unified) { return; }
+            if (slot.surface == candidate.surface) {
+                ++slot.responses;
+                return;
+            }
+        }
+        slot = candidate;
+        slot.responses = 1;
+    } else if (slot.state != OpenAIResponseState::Responding &&
+               (slot.state == OpenAIResponseState::Unknown || candidate.surface != OpenAISurface::Unified)) {
+        slot = candidate;
+    }
+}
+
+static bool FreshResponse(
+    const OpenAIActivitySnapshot& snapshot,
+    ULONGLONG now,
+    ULONGLONG maximum_age) {
+    return snapshot.state == OpenAIResponseState::Responding && snapshot.observed_at != 0 &&
+           snapshot.observed_at <= now && now - snapshot.observed_at <= maximum_age;
+}
+
+OpenAIMergedActivity ChatGPTActivity(
+    const OpenAIActivitySnapshot& snapshot,
+    ULONGLONG now,
+    ULONGLONG maximum_age) {
+    if (snapshot.surface != OpenAISurface::ChatGPT || !FreshResponse(snapshot, now, maximum_age)) {
+        return {};
+    }
+    if (snapshot.responses > 1) {
+        return {snapshot.responses, std::to_wstring(snapshot.responses) + L" ChatGPT responses"};
+    }
+    return {1, L"ChatGPT is responding"};
+}
+
+OpenAIMergedActivity CodexActivity(
     unsigned int active_codex_tasks,
     const OpenAIActivitySnapshot& snapshot,
     ULONGLONG now,
     ULONGLONG maximum_age) {
-    const bool fresh_response =
-        snapshot.state == OpenAIResponseState::Responding &&
-        snapshot.surface != OpenAISurface::Unknown && snapshot.observed_at != 0 &&
-        snapshot.observed_at <= now && now - snapshot.observed_at <= maximum_age;
-
-    if (active_codex_tasks > 0 && fresh_response && snapshot.surface == OpenAISurface::ChatGPT) {
-        const std::wstring codex_detail = active_codex_tasks == 1
-                                              ? L"1 Codex task"
-                                              : std::to_wstring(active_codex_tasks) + L" Codex tasks";
-        return OpenAIMergedActivity{
-            active_codex_tasks + 1,
-            codex_detail + L" + ChatGPT response"};
-    }
     if (active_codex_tasks == 1) {
         return OpenAIMergedActivity{1, L"1 Codex task is running"};
     }
@@ -198,14 +279,15 @@ OpenAIMergedActivity MergeOpenAIActivity(
             active_codex_tasks,
             std::to_wstring(active_codex_tasks) + L" Codex tasks are running"};
     }
-    if (!fresh_response) {
+    if (!FreshResponse(snapshot, now, maximum_age)) {
         return {};
-    }
-    if (snapshot.surface == OpenAISurface::ChatGPT) {
-        return OpenAIMergedActivity{1, L"ChatGPT is responding"};
     }
     if (snapshot.surface == OpenAISurface::Unified) {
         return OpenAIMergedActivity{1, L"OpenAI is responding"};
+    }
+    if (snapshot.surface != OpenAISurface::Codex) { return {}; }
+    if (snapshot.responses > 1) {
+        return {snapshot.responses, std::to_wstring(snapshot.responses) + L" Codex responses"};
     }
     return OpenAIMergedActivity{1, L"Codex is responding"};
 }
@@ -217,13 +299,16 @@ OpenAIActivitySnapshot OpenAIComposerClassifier::Observe(
         return MakeSnapshot(OpenAIResponseState::Unknown, OpenAISurface::Unknown, observed_at);
     }
 
-    OpenAISurface surface = SurfaceFromDocumentName(observation.document_name);
+    OpenAISurface surface = observation.editor_surface;
+    if (surface == OpenAISurface::Unknown) {
+        surface = SurfaceFromDocumentName(observation.document_name);
+    }
     // Newer unified builds use the thread title as the Document name. Never
     // guess ChatGPT vs Codex or count an anonymous response twice. Require
     // the whole new primary signature and a recognized action in this case.
     if (surface == OpenAISurface::Unknown && !observation.document_name.empty() &&
-        HasClassToken(observation.class_name, L"bg-composer-primary") &&
-        HasClassToken(observation.class_name, L"text-composer-primary") &&
+        (HasClassToken(observation.class_name, L"bg-composer-primary") ||
+         HasClassToken(observation.class_name, L"bg-neutral-solid")) &&
         (EqualsInsensitive(observation.name, L"Stop") || EqualsInsensitive(observation.name, L"Send"))) {
         surface = OpenAISurface::Unified;
     }
@@ -285,20 +370,20 @@ public:
         condition_.notify_all();
     }
 
-    OpenAIActivitySnapshot Snapshot() const {
+    OpenAIComposerSet Snapshot() const {
         std::lock_guard lock(mutex_);
         return snapshot_;
     }
 
 private:
-    OpenAIActivitySnapshot Query(
+    OpenAIComposerSet Query(
         IUIAutomation* automation,
         IUIAutomationCondition* button_condition,
         IUIAutomationTreeWalker* walker,
         const std::vector<DWORD>& process_ids) {
         const ULONGLONG observed_at = GetTickCount64();
-        OpenAIActivitySnapshot best{
-            OpenAIResponseState::Unknown, OpenAISurface::Unknown, observed_at};
+        OpenAIComposerSet sample;
+        sample.codex.observed_at = sample.chatgpt.observed_at = observed_at;
         const auto windows = FindTargetWindows(process_ids);
         std::erase_if(classifiers_, [&windows](const auto& item) {
             return std::find(windows.begin(), windows.end(), item.first) == windows.end();
@@ -331,21 +416,15 @@ private:
                 if (!found) {
                     continue;
                 }
-                OpenAIActivitySnapshot candidate =
-                    classifiers_[window].Observe(observation, observed_at);
-                if (candidate.state == OpenAIResponseState::Responding) {
-                    buttons->Release();
-                    return candidate;
-                }
-                if (candidate.state == OpenAIResponseState::Inactive) {
-                    best = candidate;
-                }
-                // A disabled or unrelated composer must not mask a later
-                // responding one in the same multi-pane window.
+                // Neither active nor idle composers may mask another pane.
+                const auto surface = observation.editor_surface == OpenAISurface::Unknown
+                                         ? SurfaceFromDocumentName(observation.document_name)
+                                         : observation.editor_surface;
+                sample.Add(classifiers_[window][surface].Observe(observation, observed_at));
             }
             buttons->Release();
         }
-        return best;
+        return sample;
     }
 
     void Run(std::stop_token stop_token) {
@@ -370,7 +449,7 @@ private:
                 UIA_ControlTypePropertyId,
                 button_type,
                 &button_condition);
-            automation->get_ControlViewWalker(&walker);
+            automation->get_RawViewWalker(&walker);
             VariantClear(&button_type);
         }
 
@@ -384,7 +463,7 @@ private:
                 observed_generation = target_generation_;
             }
 
-            OpenAIActivitySnapshot next;
+            OpenAIComposerSet next;
             if (!process_ids.empty() && automation != nullptr && button_condition != nullptr &&
                 walker != nullptr) {
                 next = Query(automation, button_condition, walker, process_ids);
@@ -421,9 +500,9 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable_any condition_;
     std::vector<DWORD> process_ids_;
-    OpenAIActivitySnapshot snapshot_;
+    OpenAIComposerSet snapshot_;
     ULONGLONG target_generation_{0};
-    std::unordered_map<HWND, OpenAIComposerClassifier> classifiers_;
+    std::unordered_map<HWND, std::unordered_map<OpenAISurface, OpenAIComposerClassifier>> classifiers_;
     std::jthread worker_;
 };
 
@@ -435,7 +514,7 @@ void OpenAIUnifiedActivityProbe::SetTargets(std::vector<DWORD> process_ids) {
     impl_->SetTargets(std::move(process_ids));
 }
 
-OpenAIActivitySnapshot OpenAIUnifiedActivityProbe::Snapshot() const {
+OpenAIComposerSet OpenAIUnifiedActivityProbe::Snapshot() const {
     return impl_->Snapshot();
 }
 

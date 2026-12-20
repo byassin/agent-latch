@@ -2,6 +2,14 @@
 
 All notable changes to AgentLatch will be documented here.
 
+## [0.7.1] - 2026-12-20
+
+- Track ChatGPT responses separately from Codex work, including independent activity rows, modes, restart protection and release delays. Existing profiles inherit the previous OpenAI settings.
+- Recognize the updated unified Windows app composer and distinguish known chat controls from Codex controls. Hidden and ambiguous chats remain best effort.
+- In Health, distinguish configured hooks, pending approval, disabled hooks, trusted hooks and observed work. **Run check** can query the packaged Codex runtime without granting trust.
+- Keep equivalent Codex hook definitions in place across upgrades. Repair missing or outdated entries without replacing unrelated commands.
+- Report separate composer states and current-run work hook evidence in status JSON. Refresh both screenshot sets and add regression coverage for worker release, configuration upgrades and overlapping activity.
+
 ## [0.7.0] - 2026-12-20
 
 - **History:** correlate the last 24 hours of local protection transitions with Windows sleep, standby, resume and restart events. Select a row for details and see when evidence is incomplete.

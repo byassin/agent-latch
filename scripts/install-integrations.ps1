@@ -155,6 +155,20 @@ function Test-AgentLatchProviderEntry {
         [string]::Equals([string]$arguments[1], $ProviderKey, [StringComparison]::OrdinalIgnoreCase)
 }
 
+function Test-SafeCodexCommand {
+    param([string]$Candidate)
+
+    # Both forms work in Windows shells. Compare the path case-insensitively
+    # but keep exact flags: a leading &, bare quotes or extra arguments do not
+    # describe a supported command. Never execute a command from hooks.json.
+    $suffix = ' --hook codex'
+    if (-not $Candidate.EndsWith($suffix, [StringComparison]::Ordinal)) { return $false }
+    $executable = $Candidate.Substring(0, $Candidate.Length - $suffix.Length)
+    return [string]::Equals($executable, ('cmd.exe /d /c call "' + $AgentLatchPath + '"'), [StringComparison]::OrdinalIgnoreCase) -or
+        ($AgentLatchPath -match '^[A-Za-z]:[\\A-Za-z0-9_.-]+$' -and
+         [string]::Equals($executable, $AgentLatchPath, [StringComparison]::OrdinalIgnoreCase))
+}
+
 function Test-HookEntryMatches {
     param(
         $Entry,
@@ -195,13 +209,36 @@ function Update-NestedHook {
     $changed = $false
     $found = $false
     $updatedGroups = @()
+    $shortTimeout = $ProviderKey -eq 'codex' -and $EventName -in @('Interrupt', 'SessionEnd')
+    $timeout = if ($shortTimeout) { 3 } else { 5 }
 
     foreach ($group in $groups) {
         $commands = @(Get-ArrayProperty $group 'hooks')
         $keptCommands = @()
         foreach ($entry in $commands) {
             if (Test-AgentLatchProviderEntry $entry $ProviderKey) {
-                if (-not $Remove -and -not $found -and
+                if (-not $Remove -and -not $found -and $ProviderKey -eq 'codex') {
+                    # Codex approvals depend on the hook definition and its
+                    # position. Repair only broken fields, never reorder the
+                    # group or drop user choices such as matcher or disabled.
+                    if (-not (Test-SafeCodexCommand $entry.command) -or @(Get-ArrayProperty $entry 'args').Count) {
+                        $entry.command = $Command
+                        $entry.PSObject.Properties.Remove('args')
+                        $changed = $true
+                    }
+                    if ($entry.type -cne 'command') {
+                        Set-ObjectProperty $entry 'type' 'command'
+                        $changed = $true
+                    }
+                    if ($null -ne $entry.PSObject.Properties['timeout'] -and
+                        (($entry.timeout -isnot [int] -and $entry.timeout -isnot [long]) -or
+                         $entry.timeout -lt 1 -or ($shortTimeout -and $entry.timeout -gt 3))) {
+                        $entry.timeout = $timeout
+                        $changed = $true
+                    }
+                    $found = $true
+                    $keptCommands += $entry
+                } elseif (-not $Remove -and -not $found -and
                     (Test-HookEntryMatches $entry $Command $CommandArguments)) {
                     $found = $true
                     $keptCommands += $entry
@@ -229,7 +266,7 @@ function Update-NestedHook {
         if ($CommandArguments.Count -gt 0) {
             $handler['args'] = @($CommandArguments)
         }
-        $handler['timeout'] = if ($ProviderKey -eq 'codex' -and $EventName -in @('Interrupt', 'SessionEnd')) { 3 } else { 5 }
+        $handler['timeout'] = $timeout
         $updatedGroups += [pscustomobject]@{
             hooks = @([pscustomobject]$handler)
         }
@@ -472,7 +509,8 @@ if ($hasStatusKeyOverride -or
                         $previousCommand = [string]$existingCommandProperty.Value
                     }
                 }
-                if (-not [string]::Equals($previousCommand, $integrationCommand, [StringComparison]::Ordinal)) {
+                if (-not [string]::Equals($previousCommand, $integrationCommand, [StringComparison]::Ordinal) -and
+                    -not ($integration.Name -eq 'Codex' -and (Test-SafeCodexCommand $previousCommand))) {
                     New-ItemProperty -Path $statusKey -Name $hookSeenValueName -Value 0 -PropertyType DWord -Force | Out-Null
                 }
                 New-ItemProperty -Path $statusKey -Name $expectedValueName -Value 1 -PropertyType DWord -Force | Out-Null
@@ -501,6 +539,11 @@ if (-not $WhatIfPreference -and -not [string]::IsNullOrWhiteSpace($InstallMarker
 
 if ($WhatIfPreference) {
     Write-Host 'Preview complete. No configuration files were written.'
+} elseif ($Uninstall) {
+    Write-Host 'Selected AgentLatch lifecycle hooks were removed.'
 } else {
-    Write-Host $(if ($Uninstall) { 'Selected AgentLatch lifecycle hooks were removed.' } else { 'AgentLatch lifecycle hooks are ready. Restart active agent sessions so they reload their configuration. Unified OpenAI app response and Codex task detection work automatically and require no chat command.' })
+    Write-Host 'AgentLatch lifecycle hooks are configured. Restart active agent sessions so they reload their configuration.'
+    if ($providers -contains 'Codex') {
+        Write-Host 'Review new or changed AgentLatch hooks in Codex before relying on hook signals. Automatic activity detection requires no chat command.'
+    }
 }

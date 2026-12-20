@@ -29,12 +29,22 @@ struct OpenAIComposerObservation {
     std::wstring document_name;
     bool is_enabled{false};
     bool is_offscreen{false};
+    OpenAISurface editor_surface{OpenAISurface::Unknown};
 };
 
 struct OpenAIActivitySnapshot {
     OpenAIResponseState state{OpenAIResponseState::Unknown};
     OpenAISurface surface{OpenAISurface::Unknown};
     ULONGLONG observed_at{0};
+    unsigned int responses{0};
+};
+
+// One sample covers all exposed composers in all targeted app windows.
+struct OpenAIComposerSet {
+    OpenAIActivitySnapshot codex;
+    OpenAIActivitySnapshot chatgpt;
+
+    void Add(const OpenAIActivitySnapshot& candidate);
 };
 
 struct OpenAIMergedActivity {
@@ -42,12 +52,17 @@ struct OpenAIMergedActivity {
     std::wstring detail;
 };
 
-OpenAIMergedActivity MergeOpenAIActivity(
+OpenAIMergedActivity CodexActivity(
     unsigned int active_codex_tasks,
     const OpenAIActivitySnapshot& snapshot,
     ULONGLONG now,
     ULONGLONG maximum_age);
+OpenAIMergedActivity ChatGPTActivity(
+    const OpenAIActivitySnapshot& snapshot,
+    ULONGLONG now,
+    ULONGLONG maximum_age);
 
+OpenAISurface OpenAIEditorSurface(const std::wstring& editor_label);
 bool IsOpenAIComposerClass(const std::wstring& class_name);
 std::vector<DWORD> NormalizeOpenAITargets(std::vector<DWORD> process_ids);
 
@@ -72,7 +87,7 @@ public:
     OpenAIUnifiedActivityProbe& operator=(const OpenAIUnifiedActivityProbe&) = delete;
 
     void SetTargets(std::vector<DWORD> process_ids);
-    OpenAIActivitySnapshot Snapshot() const;
+    OpenAIComposerSet Snapshot() const;
 
 private:
     class Impl;

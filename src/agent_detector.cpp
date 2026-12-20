@@ -83,6 +83,12 @@ bool IsBundledCodexPath(std::wstring path) {
            ContainsCaseInsensitive(path, L"\\AppData\\Local\\OpenAI\\Codex\\bin\\");
 }
 
+bool IsPackagedChatGPTRoot(const ProcessEntry& process) {
+    return process.is_provider_root && process.provider == Provider::Codex && !process.activity_capable &&
+           _wcsicmp(process.executable.c_str(), L"ChatGPT.exe") == 0 &&
+           ContainsCaseInsensitive(process.executable_path, L"\\WindowsApps\\OpenAI.Codex_");
+}
+
 void NormalizeProcessTree(std::vector<ProcessEntry>* processes) {
     std::unordered_map<DWORD, std::size_t> index_by_pid;
     for (std::size_t index = 0; index < processes->size(); ++index) {
@@ -525,24 +531,40 @@ void AgentDetector::ApplyProviderDelay(DetectionResult& result, ULONGLONG now, c
     if (!result.recently_active) { last_activity_.erase(index); }
 }
 
+void AgentDetector::ApplyComposerActivity(DetectionResult& result, const OpenAIComposerSet& sample,
+                                          unsigned int active_codex_tasks, ULONGLONG now, const Settings& settings) {
+    if (settings.ProviderMode(result.provider) != DetectionMode::Tasks) { return; }
+    const auto activity = result.provider == Provider::ChatGPT
+                              ? ChatGPTActivity(sample.chatgpt, now, kOpenAIActivityMaximumAgeMilliseconds)
+                              : CodexActivity(active_codex_tasks, sample.codex, now,
+                                              kOpenAIActivityMaximumAgeMilliseconds);
+    if (activity.active_instances > 0) {
+        last_activity_[ProviderIndex(result.provider)] = now;
+        ApplyOpenAIActivityToDetectionResult(&result, activity, now);
+    }
+}
+
 std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, const Settings& settings) {
-    const bool track_openai_tasks = settings.codex_mode == DetectionMode::Tasks;
+    const bool track_codex_tasks = settings.codex_mode == DetectionMode::Tasks;
+    const bool track_chat_tasks = settings.chatgpt_mode == DetectionMode::Tasks;
     std::vector<ProcessEntry> processes = SnapshotProcesses();
     NormalizeProcessTree(&processes);
 
     std::vector<DWORD> packaged_openai_process_ids;
+    unsigned int packaged_openai_instances = 0;
     for (const ProcessEntry& process : processes) {
-        if (track_openai_tasks && process.is_provider_root && process.provider == Provider::Codex &&
-            !process.activity_capable && _wcsicmp(process.executable.c_str(), L"ChatGPT.exe") == 0 &&
-            ContainsCaseInsensitive(process.executable_path, L"\\WindowsApps\\OpenAI.Codex_")) {
-            packaged_openai_process_ids.push_back(process.pid);
+        if (IsPackagedChatGPTRoot(process)) {
+            ++packaged_openai_instances;
+            if (track_codex_tasks || track_chat_tasks) {
+                packaged_openai_process_ids.push_back(process.pid);
+            }
         }
     }
     openai_probe_.SetTargets(std::move(packaged_openai_process_ids));
 
     ULONGLONG codex_desktop_creation_time = 0;
     for (const ProcessEntry& process : processes) {
-        if (!track_openai_tasks || process.provider != Provider::Codex || !process.is_provider_root ||
+        if (!track_codex_tasks || process.provider != Provider::Codex || !process.is_provider_root ||
             process.activity_capable || process.creation_time == 0 ||
             !ContainsCaseInsensitive(process.executable_path, L"\\WindowsApps\\OpenAI.Codex_")) {
             continue;
@@ -553,16 +575,12 @@ std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, const Settings& 
     }
     const unsigned int active_codex_tasks =
         ScanCodexDesktopSessions(now, codex_desktop_creation_time);
-    const OpenAIMergedActivity openai_activity = MergeOpenAIActivity(
-        active_codex_tasks,
-        openai_probe_.Snapshot(),
-        now,
-        kOpenAIActivityMaximumAgeMilliseconds);
-    if (openai_activity.active_instances > 0) {
-        last_activity_[ProviderIndex(Provider::Codex)] = now;
-    }
+    const auto composer_sample = openai_probe_.Snapshot();
 
     std::unordered_map<int, unsigned int> root_counts;
+    // Only the packaged app counts as ChatGPT presence. Native Codex CLI
+    // roots, subprocesses and session files must never keep a chat alive.
+    root_counts[ProviderIndex(Provider::ChatGPT)] = packaged_openai_instances;
     std::unordered_map<int, unsigned int> activity_root_counts;
     std::unordered_set<int> active_process_providers;
     std::unordered_map<DWORD, ProcessMetric> current_metrics;
@@ -578,7 +596,7 @@ std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, const Settings& 
                 ++activity_root_counts[ProviderIndex(process.provider)];
             }
         }
-        if (!process.activity_capable || (!track_openai_tasks && process.provider == Provider::Codex)) {
+        if (!process.activity_capable || (!track_codex_tasks && process.provider == Provider::Codex)) {
             continue;
         }
 
@@ -600,7 +618,7 @@ std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, const Settings& 
                                            ? metric.io_bytes - previous->second.io_bytes
                                            : 0;
             active = cpu_delta >= kMinimumCpuDelta || io_delta >= kMinimumIoDelta;
-        } else if (initialized_ && (process.provider != Provider::Codex || tracked_openai_tasks_)) {
+        } else if (initialized_ && (process.provider != Provider::Codex || tracked_codex_tasks_)) {
             active = true;
         }
 
@@ -611,15 +629,16 @@ std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, const Settings& 
     }
 
     previous_metrics_ = std::move(current_metrics);
-    tracked_openai_tasks_ = track_openai_tasks;
+    tracked_codex_tasks_ = track_codex_tasks;
     initialized_ = true;
 
-    static constexpr std::array<Provider, 5> providers = {
+    static constexpr std::array<Provider, 6> providers = {
         Provider::Codex,
         Provider::ClaudeCode,
         Provider::Cursor,
         Provider::OpenCode,
         Provider::GeminiCli,
+        Provider::ChatGPT,
     };
 
     std::vector<DetectionResult> results;
@@ -640,8 +659,8 @@ std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, const Settings& 
         }
         result.open_detail = open_detail.str();
 
-        if (provider == Provider::Codex) {
-            ApplyOpenAIActivityToDetectionResult(&result, openai_activity, now);
+        if (provider == Provider::Codex || provider == Provider::ChatGPT) {
+            ApplyComposerActivity(result, composer_sample, active_codex_tasks, now, settings);
         }
         ApplyProviderDelay(result, now, settings);
         if (result.activity_detail.empty()) {
@@ -689,6 +708,45 @@ bool RunAgentDetectorSelfTests() {
         settings.cursor_mode = DetectionMode::Tasks;
         detector.ApplyProviderDelay(cursor, 34000, settings);
         if (cursor.recently_active) { return false; }
+    }
+    {
+        // Feed a single clock and process to both providers. Either may
+        // finish and expire while the other keeps working uninterrupted.
+        AgentDetector detector;
+        Settings settings;
+        settings.SetProviderDelay(Provider::Codex, 60);
+        settings.SetProviderDelay(Provider::ChatGPT, 30);
+        const auto scan = [&](Provider provider, ULONGLONG now, unsigned int tasks, bool chat) {
+            OpenAIComposerSet sample;
+            sample.Add({chat ? OpenAIResponseState::Responding : OpenAIResponseState::Inactive,
+                        OpenAISurface::ChatGPT, now});
+            DetectionResult result;
+            result.provider = provider;
+            result.running_instances = 1;
+            detector.ApplyComposerActivity(result, sample, tasks, now, settings);
+            detector.ApplyProviderDelay(result, now, settings);
+            return result;
+        };
+        constexpr auto code = Provider::Codex;
+        constexpr auto chat = Provider::ChatGPT;
+        if (scan(code, 1000, 2, true).active_task_instances != 2 ||
+            scan(chat, 1000, 2, true).active_task_instances != 1 ||
+            scan(chat, 2000, 2, false).grace_remaining_milliseconds != 29000 ||
+            scan(code, 31000, 2, false).active_task_instances != 2 ||
+            scan(chat, 31000, 2, false).recently_active ||
+            scan(code, 32000, 0, true).grace_remaining_milliseconds != 59000 ||
+            scan(chat, 32000, 0, true).active_task_instances != 1 ||
+            scan(code, 91000, 0, true).recently_active ||
+            scan(chat, 91000, 0, true).active_task_instances != 1) { return false; }
+        settings.codex_mode = DetectionMode::Off;
+        if (scan(code, 92000, 2, true).recently_active ||
+            !scan(chat, 92000, 2, true).recently_active) { return false; }
+        settings.codex_mode = DetectionMode::Tasks;
+        settings.chatgpt_mode = DetectionMode::Open;
+        if (scan(chat, 93000, 2, true).recently_active ||
+            !scan(code, 93000, 2, true).recently_active) { return false; }
+        settings.chatgpt_mode = DetectionMode::Tasks;
+        if (scan(chat, 94000, 2, false).recently_active) { return false; }
     }
     struct LifecycleCase { std::string_view json; CodexSessionLifecycle expected; };
     constexpr LifecycleCase lifecycle_cases[] = {
@@ -739,7 +797,8 @@ bool RunAgentDetectorSelfTests() {
     for (const ProcessEntry& process : process_tree) {
         const bool standalone = process.pid == 90 || process.pid == 91;
         const bool root = process.pid == 10 || process.pid == 90;
-        if (process.provider != Provider::Codex || process.activity_capable != standalone ||
+        if (IsPackagedChatGPTRoot(process) != (process.pid == 10) ||
+            process.provider != Provider::Codex || process.activity_capable != standalone ||
             process.is_provider_root != root) {
             return false;
         }
