@@ -38,10 +38,34 @@ $cases = @(
     '--startup-relay --watchdog --quit',
     '--startup-relay --restart-attempt 2'
 )
+# An older or regressed executable may *accept* these and contact an
+# installed monitor. Run the end-to-end variants only on disposable runners.
+# The native self-test exercises the parsers locally without sending IPC.
+$invalidSeconds = @()
+if ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+    $cases += @(
+        '--keep-awake --hours +2',
+        '--keep-awake --hours " 2"',
+        '--keep-awake --hours 1 --id unwanted',
+        '--stop-keep-awake --indefinite',
+        '--show --test-render-dir unused',
+        '--quit --hours 1',
+        '--background --event idle',
+        '--startup-check --capture-theme dark',
+        '--export-status unused.json --restart-attempt 1',
+        '--release --id test --ttl 10',
+        '--hook codex --source codex'
+    )
+    $invalidSeconds = @('0', '-1', '86401', '+3', '3.5', 'invalid')
+}
 foreach ($arguments in $cases) {
-    $process = Start-Process -FilePath $AgentLatchPath -ArgumentList $arguments -Wait -PassThru
+    $process = Start-Process -FilePath $AgentLatchPath -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
     if ($process.ExitCode -ne 2) {
         throw "Expected validation exit 2 for '$arguments'; got $($process.ExitCode)."
     }
 }
-Write-Host ('Manual/session capture CLI validation tests passed ({0} cases).' -f $cases.Count)
+foreach ($ttl in $invalidSeconds) {
+    $process = Start-Process -FilePath $AgentLatchPath -ArgumentList "--acquire --id test --ttl $ttl" -WindowStyle Hidden -Wait -PassThru
+    if ($process.ExitCode -ne 3) { throw "Expected validation exit 3 for invalid TTL $ttl." }
+}
+Write-Host ('CLI validation tests passed ({0} cases).' -f ($cases.Count + $invalidSeconds.Count))

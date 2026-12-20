@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(AgentLatch VERSION 0.6.1 LANGUAGES CXX RC)
+project(AgentLatch VERSION 0.7.0 LANGUAGES CXX RC)
 
 set(AGENTLATCH_VERSION_LABEL_OVERRIDE "" CACHE STRING "Optional user-visible AgentLatch version label override")
 if(AGENTLATCH_VERSION_LABEL_OVERRIDE)
@@ -38,6 +38,8 @@ add_executable(AgentLatch WIN32
     tests/claude_lifecycle_tests.cpp
     tests/native_ui_tests.cpp
     src/diagnostics.cpp
+    src/sleep_history.cpp
+    src/integration_health.cpp
     src/status_report.cpp
     tests/status_report_tests.cpp
     tests/power_request_tests.cpp
@@ -76,6 +78,7 @@ target_link_libraries(AgentLatch PRIVATE
     uxtheme
     uuid
     windowscodecs
+    wevtapi
 )
 
 if(MINGW)

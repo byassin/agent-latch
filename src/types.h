@@ -36,6 +36,8 @@ struct Latch {
     ULONGLONG expires_at{0};
     unsigned int instance_count{1};
     bool in_grace_period{false};
+    // In-memory hook correlation only. Never rendered or included in reports.
+    std::wstring turn_id;
 };
 
 const wchar_t* ProviderName(Provider provider);

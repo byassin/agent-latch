@@ -23,6 +23,16 @@ namespace {
 
 constexpr UINT kTrayCallbackMessage = WM_APP + 1;
 constexpr UINT_PTR kRefreshTimer = 1;
+constexpr UINT_PTR kDiagnosticsTimer = 2;
+
+std::wstring LocalClock() {
+    SYSTEMTIME local{};
+    GetLocalTime(&local);
+    wchar_t clock[16]{};
+    swprintf_s(clock, std::size(clock), L"%02u:%02u:%02u", static_cast<unsigned>(local.wHour),
+               static_cast<unsigned>(local.wMinute), static_cast<unsigned>(local.wSecond));
+    return clock;
+}
 constexpr UINT kRefreshMilliseconds = 2000;
 constexpr UINT kTrayIconId = 1;
 constexpr ULONGLONG kMaximumLeaseMilliseconds = 24ULL * 60ULL * 60ULL * 1000ULL;
@@ -203,6 +213,9 @@ std::wstring DetectorLatchLabel(const DetectionResult& result, DetectionMode mod
         if (result.activity_detail == L"ChatGPT is responding") {
             return L"ChatGPT response";
         }
+        if (result.activity_detail == L"OpenAI is responding") {
+            return L"OpenAI response";
+        }
         if (result.activity_detail == L"Codex is responding") {
             return L"Codex response";
         }
@@ -265,6 +278,9 @@ bool AgentLatchApp::Initialize(bool show_window) {
         L"app_started",
         L"version=" + std::wstring(kAgentLatchVersion) + L" pid=" + std::to_wstring(GetCurrentProcessId()));
     if (manual_.Active()) {
+        // Acquire before initializing the UI and scanning session history.
+        // Tick still reconciles the result and surfaces any failure.
+        power_request_.Apply(true, settings_.keep_display_on);
         diagnostics_.Write(L"manual_session_restored", manual_.Deadline() == 0 ?
             L"mode=until_stopped" : L"mode=timed original_end_preserved=1");
     }
@@ -346,7 +362,8 @@ int AgentLatchApp::Run(bool show_window) {
 
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-        if (controls_.TranslateKey(message) || IsDialogMessageW(window_, &message)) { continue; }
+        if (controls_.TranslateKey(message)) { RefreshDiagnostics(controls_.Page()); continue; }
+        if (IsDialogMessageW(window_, &message)) { continue; }
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
@@ -366,6 +383,7 @@ void AgentLatchApp::Shutdown() {
     RemoveTrayIcon();
     if (window_ != nullptr && IsWindow(window_)) {
         KillTimer(window_, kRefreshTimer);
+        KillTimer(window_, kDiagnosticsTimer);
     }
     if (idle_icon_ != nullptr) {
         DestroyIcon(idle_icon_);
@@ -390,6 +408,7 @@ void AgentLatchApp::ShowDashboard() {
         return;
     }
     ShowWindow(window_, SW_SHOWNORMAL);
+    RefreshDiagnostics(controls_.Page());
     SetForegroundWindow(window_);
     InvalidateRect(window_, nullptr, FALSE);
 }
@@ -412,7 +431,44 @@ DashboardState AgentLatchApp::DashboardSnapshot() const {
     state.now = GetTickCount64();
     state.latches = latches_.Snapshot();
     state.settings = settings_;
+    state.signals = signals_;
+    state.history = history_;
+    state.health = health_;
+    state.checking_health = checking_health_.Running();
+    state.reading_history = reading_history_.Running();
+    state.checked_at = checked_at_;
+    state.history_at = history_at_;
     return state;
+}
+
+void AgentLatchApp::RefreshDiagnostics(DashboardPage page) {
+    // Disk and Event Log reads never run in the timer / hook message path.
+    // Workers own only their inputs. Results are collected by the UI thread.
+    try {
+        if (page == DashboardPage::Health && !checking_health_.Running()) {
+            checking_health_.Start(CheckIntegrationHealth);
+        } else if (page == DashboardPage::History && !reading_history_.Running()) {
+            reading_history_.Start([path = diagnostics_.Path()] { return ReadSleepHistory(path); });
+        } else { return; }
+        SetTimer(window_, kDiagnosticsTimer, 150, nullptr);
+    } catch (const std::exception&) {
+        if (page == DashboardPage::Health) { health_.reset(); checked_at_ = L"Check unavailable"; }
+        else { history_.reset(); history_at_ = L"History unavailable"; }
+    }
+    controls_.Update(DashboardSnapshot());
+}
+
+void AgentLatchApp::CollectDiagnostics() {
+    if (reading_history_.Collect(history_)) { history_at_ = history_ ? LocalClock() : L"History unavailable"; }
+    if (checking_health_.Collect(health_)) { checked_at_ = health_ ? LocalClock() : L"Check unavailable"; }
+    if (!checking_health_.Running() && !reading_history_.Running()) { KillTimer(window_, kDiagnosticsTimer); }
+}
+
+void AgentLatchApp::NoteSignal(Provider provider, const wchar_t* source) {
+    if (provider < Provider::Codex || provider > Provider::GeminiCli) { return; }
+    auto& signal = signals_[static_cast<std::size_t>(provider) - 1];
+    if (source) { signal.last_detection = std::wstring(source) + L" " + LocalClock(); }
+    else { signal.last_hook = LocalClock(); }
 }
 
 StatusReportState AgentLatchApp::StatusSnapshot() const {
@@ -422,22 +478,26 @@ StatusReportState AgentLatchApp::StatusSnapshot() const {
     state.system_request_set = power_request_.IsSystemRequired();
     state.display_request_set = power_request_.IsDisplayRequired();
     state.captured_utc_ms = UtcMilliseconds();
+    state.composer = detector_.ComposerSnapshot();
     return state;
 }
 
 void AgentLatchApp::ChangeProviderMode(Provider provider, DetectionMode mode) {
     if (settings_.ProviderMode(provider) == mode) { return; }
+    if (!settings_.SaveProviderMode(provider, mode)) {
+        controls_.Update(DashboardSnapshot());
+        diagnostics_.Write(L"provider_mode_save_failed", std::wstring(L"provider=") + ProviderShortName(provider));
+        MessageBoxW(window_, L"Windows could not save the selected agent mode. The previous mode is still active.",
+                    L"AgentLatch", MB_OK | MB_ICONWARNING);
+        return;
+    }
     if (latches_.Find(L"restart:" + std::wstring(ProviderKey(provider))) != nullptr) {
         diagnostics_.Write(L"restart_grace_ended", std::wstring(L"provider=") +
             ProviderShortName(provider) + L" reason=mode_changed");
     }
-    settings_.SetProviderMode(provider, mode);
-    latches_.RemoveByProvider(provider);
+    latches_.RemoveAutomaticByProvider(provider);
     diagnostics_.Write(L"provider_mode_changed", std::wstring(L"provider=") +
         ProviderShortName(provider) + L" mode=" + DetectionModeLabel(mode));
-    if (!settings_.Save()) {
-        MessageBoxW(window_, L"Windows could not save the selected agent mode.", L"AgentLatch", MB_OK | MB_ICONWARNING);
-    }
     Tick(true);
 }
 
@@ -508,6 +568,7 @@ void AgentLatchApp::ShowManualMenu() {
 }
 
 void AgentLatchApp::Tick(bool scan_agents) {
+    if (reading_history_.Running() || checking_health_.Running()) { CollectDiagnostics(); }
     const ULONGLONG now = GetTickCount64();
     if (settings_.ProviderMode(Provider::ClaudeCode) == DetectionMode::Tasks) {
         const auto released = claude_lifecycle_.Refresh(latches_, now);
@@ -543,7 +604,7 @@ void AgentLatchApp::Tick(bool scan_agents) {
 
 void AgentLatchApp::UpdateDetectorLatches() {
     const ULONGLONG now = GetTickCount64();
-    for (const DetectionResult& result : detector_.Scan(now, settings_.activity_grace_seconds)) {
+    for (const DetectionResult& result : detector_.Scan(now, settings_)) {
         const std::wstring id = DetectorId(result.provider);
         const DetectionMode mode = settings_.ProviderMode(result.provider);
         const bool should_latch = mode == DetectionMode::Tasks
@@ -551,6 +612,10 @@ void AgentLatchApp::UpdateDetectorLatches() {
                                       : mode == DetectionMode::Open && result.running_instances > 0;
         if (should_latch) {
             const bool task_mode = mode == DetectionMode::Tasks;
+            if (!task_mode || !result.in_grace_period) {
+                NoteSignal(result.provider, !task_mode ? L"Open" :
+                    result.active_task_instances ? L"Task" : L"Process");
+            }
             const unsigned int instance_count = DetectorLatchInstanceCount(result, mode);
             latches_.Upsert(
                 id,
@@ -574,15 +639,8 @@ void AgentLatchApp::UpdateDetectorLatches() {
         const std::wstring restart_id = L"restart:" + std::wstring(ProviderKey(result.provider));
         const Latch* previous_restart = latches_.Find(restart_id);
         const bool had_restart = previous_restart != nullptr;
-        bool protected_work = false;
-        for (const Latch& latch : latches_.Snapshot()) {
-            if (latch.provider == result.provider && latch.kind != LatchKind::RestartGrace) {
-                protected_work = true;
-                break;
-            }
-        }
         const ULONGLONG deadline = restart_grace_.Update(result.provider, mode,
-            result.running_instances > 0, protected_work, now);
+            result.running_instances > 0, latches_.HasAutomaticWork(result.provider), now);
         if (deadline != 0) {
             latches_.Upsert(restart_id, result.provider, LatchKind::RestartGrace,
                 std::wstring(ProviderShortName(result.provider)) + L" · restart grace",
@@ -618,8 +676,8 @@ void AgentLatchApp::ReconcilePowerState() {
     const DWORD display_error = power_request_.LastDisplayError();
     const bool system_confirmed = active && power_request_.IsAvailable() &&
                                   power_request_.IsSystemRequired() && system_error == ERROR_SUCCESS;
-    const bool display_confirmed = !active || !settings_.keep_display_on ||
-                                   (power_request_.IsDisplayRequired() && display_error == ERROR_SUCCESS);
+    const bool display_confirmed = (active && settings_.keep_display_on) == power_request_.IsDisplayRequired() &&
+        display_error == ERROR_SUCCESS;
     protection_failed_ = active ? !system_confirmed :
         power_request_.IsSystemRequired() || power_request_.IsDisplayRequired();
 
@@ -630,17 +688,21 @@ void AgentLatchApp::ReconcilePowerState() {
                  << L" system_error=" << system_error
                  << L" display_error=" << display_error;
     const std::wstring power_diagnostic = power_detail.str();
-    if (power_diagnostic != last_power_diagnostic_) {
+    // An unchanged overnight request may outlive both rotating diagnostics
+    // files. Leave a fresh observation for History, not a synthetic transition.
+    const ULONGLONG sample_time = GetTickCount64();
+    if (power_diagnostic != last_power_diagnostic_ || sample_time >= next_power_sample_) {
         diagnostics_.Write(
             protection_failed_ ? L"power_request_failed"
                                : display_confirmed ? L"power_request_state" : L"display_request_failed",
             power_diagnostic);
         last_power_diagnostic_ = power_diagnostic;
+        next_power_sample_ = sample_time + 15ULL * 60 * 1000;
     }
 
     if (protection_failed_ && !protection_failure_alerted_) {
-        ShowProtectionFailureNotification(system_error != ERROR_SUCCESS ? system_error : display_error);
-        protection_failure_alerted_ = true;
+        protection_failure_alerted_ = ShowProtectionFailureNotification(
+            system_error != ERROR_SUCCESS ? system_error : display_error);
     } else if (!protection_failed_) {
         protection_failure_alerted_ = false;
     }
@@ -665,10 +727,12 @@ bool AgentLatchApp::ProcessIpcMessage(const std::wstring& message) {
         diagnostics_.Write(L"status_report_export", saved ? L"success=1" : L"success=0");
         return saved;
     }
-    if (fields[0] == L"CLAUDE2") {
+    if (fields[0] == L"CLAUDE2" || fields[0] == L"CLAUDE3") {
         ClaudeEvent event;
         if (!ParseClaudeEventMessage(fields, &event)) { return false; }
         settings_.MarkHookSeen(Provider::ClaudeCode);
+        NoteSignal(Provider::ClaudeCode, nullptr);
+        bool presence_changed = false;
         if (settings_.ProviderMode(Provider::ClaudeCode) == DetectionMode::Tasks) {
             bool previously_active = false;
             for (const auto& latch : latches_.Snapshot()) {
@@ -680,10 +744,13 @@ bool AgentLatchApp::ProcessIpcMessage(const std::wstring& message) {
             for (const auto& latch : latches_.Snapshot()) {
                 if (latch.provider == Provider::ClaudeCode && latch.kind == LatchKind::Hook) { active = true; }
             }
-            if (previously_active && !active && (event.name == L"stop" || event.name == L"subagentstop" ||
+            // Arm restart grace on the first acquisition and reconcile the
+            // last release. Tool bursts need no additional history scans.
+            presence_changed = previously_active != active;
+            if (previously_active && !active && (event.name == L"stop" || event.name == L"interrupt" || event.name == L"subagentstop" ||
                 event.name == L"sessionend" || event.name == L"stopfailure" || event.name == L"idle" ||
                 event.name == L"taskcompleted" || event.name == L"teammateidle")) {
-                HoldFinalHookRelease(latches_, Provider::ClaudeCode, GetTickCount64());
+                HoldFinalHookRelease(latches_, Provider::ClaudeCode, GetTickCount64(), settings_);
             } else if (active) {
                 latches_.Remove(L"hook-settle:claude");
             }
@@ -693,7 +760,7 @@ bool AgentLatchApp::ProcessIpcMessage(const std::wstring& message) {
                 std::to_wstring(event.background.size()) + L" owner_tracked=" +
                 std::to_wstring(event.owner.pid != 0 ? 1 : 0));
         }
-        Tick(true);
+        Tick(presence_changed);
         return true;
     }
     if (fields[0] == L"SHOW") {
@@ -728,17 +795,26 @@ bool AgentLatchApp::ProcessIpcMessage(const std::wstring& message) {
         ExecuteAction(UiAction::StopManual);
         return true;
     }
-    if (fields[0] == L"REMOVE" && fields.size() == 2) {
+    const bool codex_end = fields[0] == L"CODEX_END" && fields.size() == 2;
+    if (codex_end || (fields[0] == L"REMOVE" && (fields.size() == 2 || fields.size() == 3))) {
         const Latch* existing = latches_.Find(fields[1]);
-        const Provider provider = existing == nullptr ? Provider::External : existing->provider;
-        const bool released_hook = existing != nullptr && existing->kind == LatchKind::Hook;
-        latches_.Remove(fields[1]);
+        const Provider provider = codex_end ? Provider::Codex : existing == nullptr ? Provider::External : existing->provider;
+        const bool released_hook = codex_end || (existing != nullptr && existing->kind == LatchKind::Hook);
+        if (released_hook) { NoteSignal(provider, nullptr); }
+        if (codex_end) {
+            if (!latches_.EndCodexSession(fields[1])) { return true; }
+        } else if (fields.size() == 3) {
+            if (!fields[1].starts_with(L"codex:") || fields[2].empty()) { return false; }
+            if (!latches_.RemoveHookTurn(fields[1], fields[2])) { return true; }
+        } else {
+            latches_.Remove(fields[1]);
+        }
         if (released_hook && settings_.ProviderMode(provider) == DetectionMode::Tasks) {
-            if (HoldFinalHookRelease(latches_, provider, GetTickCount64())) {
+            if (HoldFinalHookRelease(latches_, provider, GetTickCount64(), settings_)) {
                 // Updaters can send SessionEnd before the process disappears.
                 // Keep power continuously held until the next presence samples.
                 diagnostics_.Write(L"hook_release_grace", std::wstring(L"provider=") +
-                    ProviderShortName(provider) + L" seconds=5");
+                    ProviderShortName(provider) + L" seconds=" + std::to_wstring(settings_.HookDelay(provider)));
             }
         }
         Tick(true);
@@ -747,10 +823,11 @@ bool AgentLatchApp::ProcessIpcMessage(const std::wstring& message) {
     if (fields[0] == L"SEEN" && fields.size() == 2) {
         const Provider provider = ProviderFromString(fields[1]);
         settings_.MarkHookSeen(provider);
+        NoteSignal(provider, nullptr);
         Tick(false);
         return true;
     }
-    if (fields[0] != L"UPSERT" || fields.size() != 8) {
+    if (fields[0] != L"UPSERT" || (fields.size() != 8 && fields.size() != 10)) {
         return false;
     }
 
@@ -762,6 +839,16 @@ bool AgentLatchApp::ProcessIpcMessage(const std::wstring& message) {
     ttl = std::min(ttl, kMaximumLeaseMilliseconds);
     const Provider provider = ProviderFromString(fields[2]);
     const LatchKind kind = ParseLatchKind(fields[3]);
+    std::wstring turn_id;
+    if (fields.size() == 10) {
+        if (kind != LatchKind::Hook || provider != Provider::Codex || !fields[1].starts_with(L"codex:") ||
+            fields[8].empty() || (fields[9] != L"start" && fields[9] != L"tool")) { return false; }
+        turn_id = fields[8];
+        const Latch* existing = latches_.Find(fields[1]);
+        if (fields[9] == L"tool" && existing && !existing->turn_id.empty() &&
+            existing->turn_id != turn_id) { return true; }
+    }
+    if (kind == LatchKind::Hook) { NoteSignal(provider, nullptr); }
     const DetectionMode mode = settings_.ProviderMode(provider);
     if ((kind == LatchKind::Hook && mode != DetectionMode::Tasks) ||
         (kind == LatchKind::Detector && mode == DetectionMode::Off)) {
@@ -778,7 +865,9 @@ bool AgentLatchApp::ProcessIpcMessage(const std::wstring& message) {
         fields[5],
         GetTickCount64(),
         ttl,
-        instance_count);
+        instance_count,
+        false,
+        turn_id);
     if (kind == LatchKind::Hook) {
         latches_.Remove(L"hook-settle:" + std::wstring(ProviderKey(provider)));
     }
@@ -788,6 +877,12 @@ bool AgentLatchApp::ProcessIpcMessage(const std::wstring& message) {
 
 void AgentLatchApp::ExecuteAction(UiAction action) {
     switch (action) {
+        case UiAction::CheckHealth:
+            RefreshDiagnostics(DashboardPage::Health);
+            return;
+        case UiAction::RefreshHistory:
+            RefreshDiagnostics(DashboardPage::History);
+            return;
         case UiAction::ToggleDisplay:
             settings_.keep_display_on = !settings_.keep_display_on;
             if (!settings_.Save()) {
@@ -914,7 +1009,8 @@ void AgentLatchApp::LaunchHookSetup() {
     }
 
     const std::wstring parameters = L"-NoProfile -ExecutionPolicy Bypass -File \"" + script +
-                                    L"\" -AgentLatchPath \"" + GetExecutablePath() + L"\"";
+                                    L"\" -AgentLatchPath \"" + GetExecutablePath() +
+                                    L"\" -InstallMarkerPath \"" + JoinPath(directory, L".integrations-installed") + L"\"";
     const HINSTANCE result = ShellExecuteW(
         window_, L"open", L"powershell.exe", parameters.c_str(), directory.c_str(), SW_SHOWNORMAL);
     if (reinterpret_cast<INT_PTR>(result) <= 32) {
@@ -950,9 +1046,9 @@ void AgentLatchApp::ShowTransitionNotification(bool active) {
     Shell_NotifyIconW(NIM_MODIFY, &tray_icon_);
 }
 
-void AgentLatchApp::ShowProtectionFailureNotification(DWORD error) {
+bool AgentLatchApp::ShowProtectionFailureNotification(DWORD error) {
     if (!tray_added_) {
-        return;
+        return false;
     }
     tray_icon_.uFlags = NIF_GUID | NIF_INFO;
     lstrcpynW(
@@ -965,7 +1061,7 @@ void AgentLatchApp::ShowProtectionFailureNotification(DWORD error) {
         std::to_wstring(error) + L"). AgentLatch will keep retrying.";
     lstrcpynW(tray_icon_.szInfo, message.c_str(), static_cast<int>(std::size(tray_icon_.szInfo)));
     tray_icon_.dwInfoFlags = NIIF_WARNING | NIIF_NOSOUND;
-    Shell_NotifyIconW(NIM_MODIFY, &tray_icon_);
+    return Shell_NotifyIconW(NIM_MODIFY, &tray_icon_) != FALSE;
 }
 
 void AgentLatchApp::OpenDiagnostics() {
@@ -1129,6 +1225,11 @@ LRESULT AgentLatchApp::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam)
 
     switch (message) {
         case WM_TIMER:
+            if (wparam == kDiagnosticsTimer) {
+                CollectDiagnostics();
+                controls_.Update(DashboardSnapshot());
+                return 0;
+            }
             if (wparam == kRefreshTimer) {
                 Tick(true);
             }
@@ -1147,11 +1248,20 @@ LRESULT AgentLatchApp::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam)
         case WM_COMMAND: {
             if (LOWORD(wparam) == IDCANCEL) { ShowWindow(window_, SW_HIDE); return 0; }
             DWORD release_delay = 0;
+            Provider delay_provider{};
+            if (controls_.ReadProviderDelayChange(wparam, &delay_provider, &release_delay)) {
+                if (settings_.SaveProviderDelay(delay_provider, release_delay)) {
+                    AdjustHookReleaseDelay(latches_, delay_provider, GetTickCount64(), settings_);
+                } else {
+                    diagnostics_.Write(L"settings_save_failed", std::wstring(L"setting=provider_delay provider=") +
+                        ProviderShortName(delay_provider));
+                    MessageBoxW(window_, L"Windows could not save the agent delay. The previous value is still selected.",
+                                L"AgentLatch", MB_OK | MB_ICONWARNING);
+                }
+                Tick(true); return 0;
+            }
             if (controls_.ReadReleaseDelayChange(wparam, &release_delay)) {
-                const DWORD previous = settings_.activity_grace_seconds;
-                settings_.activity_grace_seconds = release_delay;
-                if (!settings_.Save()) {
-                    settings_.activity_grace_seconds = previous;
+                if (!settings_.SaveDefaultDelay(release_delay)) {
                     diagnostics_.Write(L"settings_save_failed", L"setting=release_delay");
                     MessageBoxW(window_, L"Windows could not save the release delay. The previous value is still selected.", L"AgentLatch", MB_OK | MB_ICONWARNING);
                 }
@@ -1181,7 +1291,11 @@ LRESULT AgentLatchApp::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam)
         }
         case WM_NOTIFY: {
             LRESULT result = 0;
-            if (controls_.HandleNotify(reinterpret_cast<const NMHDR*>(lparam), &result)) { return result; }
+            const auto previous_page = controls_.Page();
+            if (controls_.HandleNotify(reinterpret_cast<const NMHDR*>(lparam), &result)) {
+                if (previous_page != controls_.Page()) { RefreshDiagnostics(controls_.Page()); }
+                return result;
+            }
             break;
         }
         case WM_DRAWITEM:
@@ -1258,7 +1372,14 @@ LRESULT AgentLatchApp::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam)
             controls_.Layout();
             return 0;
         case WM_POWERBROADCAST:
-            if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND) {
+            // Every resume sends AUTOMATIC, including those followed by a
+            // RESUMESUSPEND notification for user interaction. Reset once.
+            if (wparam == PBT_APMRESUMEAUTOMATIC) {
+                power_request_.ResetAfterResume();
+                last_power_diagnostic_.clear();
+                diagnostics_.Write(L"power_request_reset", L"reason=resume");
+                Tick(true);
+            } else if (wparam == PBT_APMRESUMESUSPEND) {
                 Tick(true);
             }
             return TRUE;

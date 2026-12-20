@@ -186,6 +186,32 @@ bool RunPowerRequestSelfTests() {
         CHECK(!request.IsAvailable() && request.LastError() == ERROR_GEN_FAILURE);
     }
     CHECK(fake.creates == 1 && fake.closes == 0);
+    // Simulate sleep discarding the OS requests: clearing the retired
+    // handle fails. Reconcile only current intent, never the old display
+    // choice or an expired timer, and never double-increment a live handle.
+    fake = FakePower{};
+    {
+        PowerRequest request(Api());
+        CHECK(request.Apply(true, true));
+        fake.system_clear_failures = fake.display_clear_failures = 1;
+        request.ResetAfterResume();
+        CHECK(fake.closes == 1 && fake.creates == 2 && request.IsAvailable());
+        CHECK(!request.IsSystemRequired() && !request.IsDisplayRequired() && request.LastError() == ERROR_SUCCESS);
+        CHECK(request.Apply(true, false) && request.Apply(true, false));
+        CHECK(fake.system_sets == 2 && fake.display_sets == 1);
+        request.ResetAfterResume();
+        CHECK(request.Apply(false, false) && fake.system_sets == 2);
+        request.ResetAfterResume();
+        CHECK(request.Apply(true, true) && fake.system_sets == 3 && fake.display_sets == 2);
+        fake.creation_failures = 1;
+        request.ResetAfterResume();
+        CHECK(!request.IsAvailable() && !request.IsSystemRequired() && !request.IsDisplayRequired());
+        CHECK(!request.Apply(true, true) && fake.creates == 5 && fake.closes == 4);
+        fake.now += PowerRequest::kCreationRetryMilliseconds;
+        CHECK(request.Apply(true, true) && fake.system_sets == 4 && fake.display_sets == 3);
+    }
+    CHECK(fake.creates == 6 && fake.closes == 5);
+
     current = nullptr;
 #undef CHECK
     return true;

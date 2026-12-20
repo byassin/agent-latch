@@ -42,11 +42,41 @@ std::wstring WindowText(HWND window) {
     wchar_t text[512]{}; GetWindowTextW(window, text, 512); return text;
 }
 
+std::wstring CellText(HWND list, int row, int column) {
+    wchar_t text[256]{};
+    ListView_GetItemText(list, row, column, text, static_cast<int>(std::size(text)));
+    return text;
+}
+
 DashboardState Fixture(Appearance appearance) {
     DashboardState state;
     state.settings.appearance = appearance;
     state.active = state.manual_active = true;
     state.now = 1000; state.manual_deadline = 28801000;
+    state.settings.SetProviderDelay(Provider::Codex, 30);
+    state.settings.SetProviderDelay(Provider::ClaudeCode, 300);
+    state.checked_at = state.history_at = L"08:24:30";
+    state.signals[0].last_detection = L"Task 08:24:29";
+    state.signals[1].last_hook = L"08:24:17";
+    state.signals[2].last_hook = L"08:22:01";
+    state.health = std::make_shared<IntegrationChecks>(IntegrationChecks{{
+        {Provider::Codex, L"Configured", L"9/9 hooks match. Review trust with /hooks in the Codex CLI."},
+        {Provider::ClaudeCode, L"Configured", L"15/15 hooks match. Run a task to verify delivery."},
+        {Provider::Cursor, L"Configured", L"8/8 hooks match. Run a task to verify delivery."},
+        {Provider::OpenCode, L"Built-in", L"No hooks needed. Run opencode.exe to check process activity."},
+        {Provider::GeminiCli, L"Incomplete", L"2/3 hooks match this app. Check paths or repair from the tray."}
+    }});
+    auto history = std::make_shared<SleepHistory>();
+    history->summary = L"24h · Local time · 1 sleep event";
+    history->rows = {
+        {L"07:10:56", L"Protection on", L"Codex, Claude"},
+        {L"07:10:53", L"Windows wake", L"Windows resumed from sleep"},
+        {L"03:02:42", L"Windows sleep", L"System idle · Last request: off at 02:47:42"},
+        {L"02:47:42", L"Protection off", L"AgentLatch has no idle sleep request"},
+        {L"02:47:41", L"Override ended", L"Timer expired"},
+        {L"18:47:41", L"Protection on", L"Manual · Yesterday"}
+    };
+    state.history = history;
     for (int index = 0; index < 24; ++index) {
         Latch latch;
         latch.id = L"fixture:" + std::to_wstring(index);
@@ -162,13 +192,23 @@ bool RunDashboardContractTests(const std::wstring& output_directory) {
             CHECK(controls.Initialize(parent, dpi));
             SetWindowLongPtrW(parent, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&controls));
             CHECK(GetDlgItem(parent, 13) == nullptr && GetDlgItem(parent, 10) == nullptr && GetDlgItem(parent, 11) == nullptr);
-            CHECK(TabCtrl_GetItemCount(controls.TabWindow()) == 3);
+            CHECK(TabCtrl_GetItemCount(controls.TabWindow()) == 5);
             CHECK((GetWindowLongPtrW(controls.TabWindow(), GWL_STYLE) & TCS_OWNERDRAWFIXED) == 0);
             for (int id : {kManualStart, kManualStop, 420, 421, kStatusReport}) {
                 CHECK((GetWindowLongPtrW(GetDlgItem(parent, id), GWL_STYLE) & BS_TYPEMASK) == BS_PUSHBUTTON);
             }
             for (int index = 0; index < 5; ++index) {
                 HWND combo = GetDlgItem(parent, kModeFirst + index);
+                HWND delay = GetDlgItem(parent, 330 + index);
+                CHECK(delay && SendMessageW(delay, CB_GETCOUNT, 0, 0) == 7);
+                constexpr DWORD options[] = {0, 30, 60, 180, 300, 600, 1800};
+                for (int choice = 0; choice < 7; ++choice) {
+                    SendMessageW(delay, CB_SETCURSEL, choice, 0);
+                    Provider changed_provider{}; DWORD changed_seconds = 999;
+                    CHECK(controls.ReadProviderDelayChange(MAKEWPARAM(330 + index, CBN_SELCHANGE),
+                        &changed_provider, &changed_seconds));
+                    CHECK(static_cast<int>(changed_provider) == index + 1 && changed_seconds == options[choice]);
+                }
                 CHECK((GetWindowLongPtrW(combo, GWL_STYLE) & (CBS_OWNERDRAWFIXED | CBS_OWNERDRAWVARIABLE)) == 0);
                 CHECK(SendMessageW(combo, CB_GETCOUNT, 0, 0) == 3);
                 for (int selection = 0; selection < 3; ++selection) {
@@ -324,6 +364,21 @@ bool RunDashboardContractTests(const std::wstring& output_directory) {
             controls.ReadManualCommand(MAKEWPARAM(75, CBN_SELCHANGE), &hours);
             auto state = Fixture(appearance);
             controls.Update(state);
+            CHECK(controls.ActionForCommand(MAKEWPARAM(502, BN_CLICKED)) == UiAction::CheckHealth);
+            CHECK(controls.ActionForCommand(MAKEWPARAM(602, BN_CLICKED)) == UiAction::RefreshHistory);
+            CHECK(SendMessageW(GetDlgItem(parent, 330), CB_GETCURSEL, 0, 0) == 1);
+            CHECK(SendMessageW(GetDlgItem(parent, 331), CB_GETCURSEL, 0, 0) == 4);
+            HWND history_list = GetDlgItem(parent, 603);
+            CHECK(ListView_GetItemCount(history_list) == 6);
+            CHECK(CellText(history_list, 2, 1) == L"Windows sleep");
+            CHECK(WindowText(GetDlgItem(parent, 531)) == L"Hook 08:24:17");
+            CHECK(WindowText(GetDlgItem(parent, 524)) == L"Incomplete");
+            state.reading_history = state.checking_health = true;
+            controls.Update(state);
+            CHECK(!IsWindowEnabled(GetDlgItem(parent, 502)) && !IsWindowEnabled(GetDlgItem(parent, 602)));
+            state.reading_history = state.checking_health = false;
+            controls.Update(state);
+            CHECK(IsWindowEnabled(GetDlgItem(parent, 502)) && IsWindowEnabled(GetDlgItem(parent, 602)));
             CHECK(SendMessageW(duration, CB_GETCURSEL, 0, 0) == 4); // Actual eight-hour session.
             CHECK(!IsWindowEnabled(GetDlgItem(parent, kManualStart))); // No redundant second step.
             SendMessageW(duration, CB_SETCURSEL, 2, 0); // User's draft choice survives periodic refresh.
@@ -367,7 +422,8 @@ bool RunDashboardContractTests(const std::wstring& output_directory) {
                 CHECK(SetWindowPos(parent, nullptr, 0, 0, size.cx, size.cy,
                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
                 controls.Layout();
-                for (DashboardPage page : {DashboardPage::Overview, DashboardPage::Agents, DashboardPage::Settings}) {
+                for (DashboardPage page : {DashboardPage::Overview, DashboardPage::Agents, DashboardPage::Health,
+                                           DashboardPage::History, DashboardPage::Settings}) {
                     controls.SelectPage(page); CHECK(controls.ValidateLayout());
                     if (page == DashboardPage::Agents) {
                         for (int index = 0; index < 5; ++index) {
@@ -387,6 +443,16 @@ bool RunDashboardContractTests(const std::wstring& output_directory) {
                         GetWindowRect(GetDlgItem(parent, 310), &first);
                         GetWindowRect(GetDlgItem(parent, kReleaseDelay), &selector);
                         CHECK(selector.bottom <= first.top);
+                    } else if (page == DashboardPage::Health) {
+                        for (int base : {510, 520, 530, 540}) {
+                            for (int i = 0; i < 5; ++i) { CHECK(TextFits(GetDlgItem(parent, base + i))); }
+                        }
+                        CHECK(TextFits(GetDlgItem(parent, 501)) && TextFits(GetDlgItem(parent, 502)));
+                    } else if (page == DashboardPage::History) {
+                        CHECK(TextFits(GetDlgItem(parent, 600)) && TextFits(GetDlgItem(parent, 601)));
+                        CHECK((GetWindowLongPtrW(history_list, GWL_STYLE) & WS_HSCROLL) == 0);
+                        ListView_SetItemState(history_list, 2, LVIS_SELECTED, LVIS_SELECTED);
+                        CHECK(WindowText(GetDlgItem(parent, 604)).find(L"System idle") != std::wstring::npos);
                     } else if (page == DashboardPage::Settings) {
                         for (int id : {420, 421, kStatusReport}) { CHECK(TextFits(GetDlgItem(parent, id))); }
                     }
@@ -423,6 +489,77 @@ bool RunDashboardContractTests(const std::wstring& output_directory) {
                     SendMessageW(checkbox, BM_SETCHECK, checked, 0);
                     CHECK(SendMessageW(checkbox, BM_GETCHECK, 0, 0) == static_cast<LRESULT>(checked));
                 }
+            }
+            const SIZE minimum = renderer.MinimumClientSize();
+            CHECK(SetWindowPos(parent, nullptr, 0, 0, minimum.cx, minimum.cy,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+            controls.Layout();
+            {
+                const auto title = GetDlgItem(parent, 40), detail = GetDlgItem(parent, 41);
+                DashboardState summary; summary.settings.appearance = appearance;
+                const auto refresh = [&]() {
+                    controls.Update(summary);
+                    return TextFits(title) && TextFits(detail) && TextFits(GetDlgItem(parent, 96)) &&
+                        TextFits(GetDlgItem(parent, 72)) && TextFits(GetDlgItem(parent, 322));
+                };
+                for (auto provider : {Provider::Codex, Provider::ClaudeCode, Provider::Cursor, Provider::OpenCode, Provider::GeminiCli}) {
+                    summary.settings.SetProviderMode(provider, DetectionMode::Off);
+                }
+                CHECK(refresh() && WindowText(title) == L"Agent tracking is off");
+                CHECK((GetWindowLongPtrW(reasons, GWL_STYLE) & WS_VISIBLE) == 0);
+                CHECK((GetWindowLongPtrW(GetDlgItem(parent, 91), GWL_STYLE) & WS_VISIBLE) == 0);
+                CHECK(WindowText(GetDlgItem(parent, 96)).find(L"Agents") != std::wstring::npos);
+                summary.settings.SetProviderMode(Provider::Codex, DetectionMode::Tasks);
+                CHECK(refresh() && WindowText(title) == L"Ready when your agents are");
+                summary.manual_active = summary.active = true;
+                summary.keep_display_on = true; summary.display_request_accepted = false;
+                summary.display_request_error = ERROR_ACCESS_DENIED;
+                CHECK(refresh() && WindowText(title) == L"Display needs attention");
+                CHECK(WindowText(detail).find(L"error 5") != std::wstring::npos);
+                summary.keep_display_on = false;
+                CHECK(refresh() && WindowText(detail).find(L"release") != std::wstring::npos);
+                summary.system_request_accepted = false; summary.system_request_error = ERROR_ACCESS_DENIED;
+                CHECK(refresh() && WindowText(title) == L"Sleep protection needs attention");
+                CHECK(WindowText(GetDlgItem(parent, 72)).find(L"not confirmed") != std::wstring::npos);
+                CHECK(WindowText(GetDlgItem(parent, 96)).find(L"keeping your PC awake") == std::wstring::npos);
+                summary.system_request_accepted = summary.display_request_accepted = true;
+                summary.manual_active = false;
+                summary.now = 1000;
+                Latch first; first.id = L"grace:short"; first.provider = Provider::Codex;
+                first.kind = LatchKind::Detector; first.in_grace_period = true; first.expires_at = summary.now + 119000;
+                Latch last = first; last.id = L"grace:long"; last.provider = Provider::Cursor;
+                last.kind = LatchKind::RestartGrace; last.expires_at = summary.now + 599000;
+                summary.settings.cursor_mode = DetectionMode::Open;
+                summary.latches = {last, first};
+                CHECK(refresh() && WindowText(title) == L"Releasing in 9m 59s");
+                CHECK((GetWindowLongPtrW(reasons, GWL_STYLE) & WS_VISIBLE) != 0);
+                CHECK((GetWindowLongPtrW(GetDlgItem(parent, 95), GWL_STYLE) & WS_VISIBLE) == 0);
+                CHECK(CellText(reasons, 1, 2) == L"Releasing in 1m 59s");
+                CHECK(WindowText(GetDlgItem(parent, 322)).find(L"9m 59s") != std::wstring::npos);
+                CHECK(ListView_GetStringWidth(reasons, L"Releasing in 29m 59s") + scale(12) <= ListView_GetColumnWidth(reasons, 2));
+                CHECK(ListView_GetStringWidth(reasons, L"External request") + scale(12) <= ListView_GetColumnWidth(reasons, 1));
+                summary.now += 118001;
+                CHECK(refresh() && CellText(reasons, 1, 2) == L"Releasing in 1s");
+                summary.now += 999;
+                CHECK(refresh() && CellText(reasons, 1, 2) == L"Releasing now");
+                summary.latches.pop_back();
+                summary.manual_active = true;
+                CHECK(refresh() && WindowText(title) == L"Sleep protection is on");
+                CHECK(WindowText(GetDlgItem(parent, 72)).find(L"Other sources stay active") != std::wstring::npos);
+                summary.manual_active = false;
+                first.in_grace_period = false; first.expires_at = 0;
+                summary.latches.push_back(first);
+                CHECK(refresh() && WindowText(title) == L"Sleep protection is on");
+                summary.latches.back().kind = LatchKind::External;
+                CHECK(refresh() && WindowText(title) == L"Sleep protection is on");
+                CHECK(CellText(reasons, 1, 1) == L"External request");
+                CHECK(WindowText(GetDlgItem(parent, 320)) == L"Watching for active tasks");
+                summary.latches.back().provider = Provider::Cursor;
+                CHECK(refresh() && WindowText(GetDlgItem(parent, 322)).find(L"Waiting for restart") == 0);
+                summary.latches.erase(summary.latches.begin());
+                CHECK(refresh() && WindowText(GetDlgItem(parent, 322)) == L"Waiting for app to open");
+                CHECK(CellText(reasons, 0, 1) == L"External request");
+                controls.Update(state);
             }
             state.manual_active = false; state.active = false; state.latches.clear(); controls.Update(state);
             state.display_request_accepted = false; state.display_request_error = ERROR_ACCESS_DENIED;

@@ -13,25 +13,55 @@ param(
 $ErrorActionPreference = 'Stop'
 $sourceRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $sourceExecutable = Join-Path $sourceRoot 'AgentLatch.exe'
-if (-not (Test-Path -LiteralPath $sourceExecutable)) {
+if (-not (Test-Path -LiteralPath $sourceExecutable -PathType Leaf)) {
     $sourceExecutable = Join-Path $PSScriptRoot 'AgentLatch.exe'
 }
-if (-not (Test-Path -LiteralPath $sourceExecutable)) {
+if (-not (Test-Path -LiteralPath $sourceExecutable -PathType Leaf)) {
     throw 'AgentLatch.exe must be beside install.ps1 or in the release root.'
 }
 
 $InstallDirectory = [System.IO.Path]::GetFullPath($InstallDirectory)
+$installedExecutable = Join-Path $InstallDirectory 'AgentLatch.exe'
+$scriptNames = @('install-integrations.ps1', 'uninstall.ps1')
+# Check the destination before stopping a running monitor or replacing any file.
+if (-not [System.IO.Directory]::GetParent($InstallDirectory) -or
+    ((Test-Path -LiteralPath $InstallDirectory) -and
+     ((Get-Item -LiteralPath $InstallDirectory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+    throw 'Choose a dedicated AgentLatch directory, not a drive root or link.'
+}
+foreach ($path in @($sourceExecutable, $installedExecutable)) {
+    if (Test-Path -LiteralPath $path) {
+        $file = Get-Item -LiteralPath $path -Force
+        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $file.VersionInfo.ProductName -ne 'AgentLatch' -or $file.VersionInfo.OriginalFilename -ne 'AgentLatch.exe') {
+            throw "Expected a regular AgentLatch executable: $path"
+        }
+    }
+}
+foreach ($scriptName in $scriptNames) {
+    $destination = Join-Path $InstallDirectory $scriptName
+    if (Test-Path -LiteralPath $destination) {
+        $file = Get-Item -LiteralPath $destination -Force
+        # Legacy portable releases have no manifest. Don't claim a shared
+        # folder's generic uninstall.ps1 based on its filename alone.
+        $identifier = if ($scriptName -eq 'uninstall.ps1') { 'AgentLatch.exe' } else { '$AgentLatchPath' }
+        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            -not (Test-Path -LiteralPath $installedExecutable -PathType Leaf) -or
+            -not (Select-String -LiteralPath $destination -SimpleMatch $identifier -Quiet)) {
+            throw "Refusing to overwrite an unrelated script or link: $destination"
+        }
+    }
+}
 if ($PSCmdlet.ShouldProcess($InstallDirectory, 'Install AgentLatch')) {
     if (-not $NoStop) {
-        $quitProcess = Start-Process -FilePath $sourceExecutable -ArgumentList '--quit' -Wait -PassThru
+        $quitProcess = Start-Process -FilePath $sourceExecutable -ArgumentList '--quit' -WindowStyle Hidden -Wait -PassThru
         if ($quitProcess.ExitCode -ne 0) {
             throw "Could not stop the current AgentLatch instance (exit code $($quitProcess.ExitCode))."
         }
         Start-Sleep -Milliseconds 300
     }
 
-    New-Item -ItemType Directory -Path $InstallDirectory -Force | Out-Null
-    $installedExecutable = Join-Path $InstallDirectory 'AgentLatch.exe'
+    [System.IO.Directory]::CreateDirectory($InstallDirectory) | Out-Null
     if (-not [string]::Equals(
             [System.IO.Path]::GetFullPath($sourceExecutable),
             [System.IO.Path]::GetFullPath($installedExecutable),
@@ -46,15 +76,20 @@ if ($PSCmdlet.ShouldProcess($InstallDirectory, 'Install AgentLatch')) {
             }
         }
     }
-    foreach ($scriptName in @('install-integrations.ps1', 'uninstall.ps1')) {
+    foreach ($scriptName in $scriptNames) {
         $candidate = Join-Path $PSScriptRoot $scriptName
-        if (Test-Path -LiteralPath $candidate) {
-            Copy-Item -LiteralPath $candidate -Destination (Join-Path $InstallDirectory $scriptName) -Force
+        $destination = Join-Path $InstallDirectory $scriptName
+        if ((Test-Path -LiteralPath $candidate -PathType Leaf) -and $candidate -ne $destination) {
+            Copy-Item -LiteralPath $candidate -Destination $destination -Force
         }
     }
     if ($StartWithWindows) {
-        New-Item -Path $StartupRegistryPath -Force | Out-Null
-        New-ItemProperty -Path $StartupRegistryPath -Name 'AgentLatch' -Value ('"{0}" --background' -f $installedExecutable) -PropertyType String -Force | Out-Null
+        # New-Item -Force can replace an existing registry key and all its
+        # values. Only the AgentLatch value belongs to us.
+        if (-not (Test-Path -LiteralPath $StartupRegistryPath)) {
+            New-Item -Path $StartupRegistryPath | Out-Null
+        }
+        New-ItemProperty -LiteralPath $StartupRegistryPath -Name 'AgentLatch' -Value ('"{0}" --background' -f $installedExecutable) -PropertyType String -Force | Out-Null
     }
     if (-not $SkipHooks) {
         $integrationInstaller = Join-Path $InstallDirectory 'install-integrations.ps1'

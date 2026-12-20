@@ -19,11 +19,15 @@ public:
         ULONGLONG now,
         ULONGLONG ttl_milliseconds,
         unsigned int instance_count = 1,
-        bool in_grace_period = false);
+        bool in_grace_period = false,
+        const std::wstring& turn_id = {});
 
     bool Remove(const std::wstring& id);
+    bool RemoveHookTurn(const std::wstring& id, const std::wstring& turn_id);
+    bool EndCodexSession(const std::wstring& base_id);
     bool RemoveByKind(LatchKind kind);
-    bool RemoveByProvider(Provider provider);
+    bool RemoveAutomaticByProvider(Provider provider);
+    bool HasAutomaticWork(Provider provider) const;
     bool Expire(ULONGLONG now);
     void Clear();
 

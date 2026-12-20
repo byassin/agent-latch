@@ -160,7 +160,9 @@ std::vector<HWND> FindTargetWindows(const std::vector<DWORD>& process_ids) {
 
 bool IsOpenAIComposerClass(const std::wstring& class_name) {
     return HasClassToken(class_name, L"size-token-button-composer") &&
-           HasClassToken(class_name, L"bg-primary-solid");
+           (HasClassToken(class_name, L"bg-primary-solid") ||
+            (HasClassToken(class_name, L"bg-composer-primary") &&
+             HasClassToken(class_name, L"text-composer-primary")));
 }
 
 std::vector<DWORD> NormalizeOpenAITargets(std::vector<DWORD> process_ids) {
@@ -202,6 +204,9 @@ OpenAIMergedActivity MergeOpenAIActivity(
     if (snapshot.surface == OpenAISurface::ChatGPT) {
         return OpenAIMergedActivity{1, L"ChatGPT is responding"};
     }
+    if (snapshot.surface == OpenAISurface::Unified) {
+        return OpenAIMergedActivity{1, L"OpenAI is responding"};
+    }
     return OpenAIMergedActivity{1, L"Codex is responding"};
 }
 
@@ -212,7 +217,16 @@ OpenAIActivitySnapshot OpenAIComposerClassifier::Observe(
         return MakeSnapshot(OpenAIResponseState::Unknown, OpenAISurface::Unknown, observed_at);
     }
 
-    const OpenAISurface surface = SurfaceFromDocumentName(observation.document_name);
+    OpenAISurface surface = SurfaceFromDocumentName(observation.document_name);
+    // Newer unified builds use the thread title as the Document name. Never
+    // guess ChatGPT vs Codex or count an anonymous response twice. Require
+    // the whole new primary signature and a recognized action in this case.
+    if (surface == OpenAISurface::Unknown && !observation.document_name.empty() &&
+        HasClassToken(observation.class_name, L"bg-composer-primary") &&
+        HasClassToken(observation.class_name, L"text-composer-primary") &&
+        (EqualsInsensitive(observation.name, L"Stop") || EqualsInsensitive(observation.name, L"Send"))) {
+        surface = OpenAISurface::Unified;
+    }
     if (surface == OpenAISurface::Unknown) {
         return MakeSnapshot(OpenAIResponseState::Unknown, surface, observed_at);
     }
@@ -238,7 +252,8 @@ OpenAIActivitySnapshot OpenAIComposerClassifier::Observe(
         (!localized_idle_label_.empty() && observation.name == localized_idle_label_)) {
         return MakeSnapshot(OpenAIResponseState::Inactive, surface, observed_at);
     }
-    if (EqualsInsensitive(observation.name, L"Stop") || !localized_idle_label_.empty()) {
+    if (EqualsInsensitive(observation.name, L"Stop") ||
+        (!localized_idle_label_.empty() && !EqualsInsensitive(localized_idle_label_, L"Send"))) {
         return MakeSnapshot(OpenAIResponseState::Responding, surface, observed_at);
     }
     return MakeSnapshot(OpenAIResponseState::Unknown, surface, observed_at);
@@ -284,7 +299,11 @@ private:
         const ULONGLONG observed_at = GetTickCount64();
         OpenAIActivitySnapshot best{
             OpenAIResponseState::Unknown, OpenAISurface::Unknown, observed_at};
-        for (HWND window : FindTargetWindows(process_ids)) {
+        const auto windows = FindTargetWindows(process_ids);
+        std::erase_if(classifiers_, [&windows](const auto& item) {
+            return std::find(windows.begin(), windows.end(), item.first) == windows.end();
+        });
+        for (HWND window : windows) {
             IUIAutomationElement* root = nullptr;
             if (FAILED(automation->ElementFromHandle(window, &root)) || root == nullptr) {
                 continue;
@@ -321,7 +340,8 @@ private:
                 if (candidate.state == OpenAIResponseState::Inactive) {
                     best = candidate;
                 }
-                break;
+                // A disabled or unrelated composer must not mask a later
+                // responding one in the same multi-pane window.
             }
             buttons->Release();
         }
@@ -360,6 +380,7 @@ private:
             {
                 std::lock_guard lock(mutex_);
                 process_ids = process_ids_;
+                if (observed_generation != target_generation_) { classifiers_.clear(); }
                 observed_generation = target_generation_;
             }
 

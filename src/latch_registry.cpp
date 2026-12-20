@@ -13,7 +13,8 @@ bool LatchRegistry::Upsert(
     ULONGLONG now,
     ULONGLONG ttl_milliseconds,
     unsigned int instance_count,
-    bool in_grace_period) {
+    bool in_grace_period,
+    const std::wstring& turn_id) {
     if (id.empty()) {
         return false;
     }
@@ -31,6 +32,7 @@ bool LatchRegistry::Upsert(
         latch.expires_at = ttl_milliseconds == 0 ? 0 : now + ttl_milliseconds;
         latch.instance_count = std::max(1u, instance_count);
         latch.in_grace_period = in_grace_period;
+        latch.turn_id = turn_id;
         latches_.emplace(id, std::move(latch));
         return true;
     }
@@ -40,7 +42,7 @@ bool LatchRegistry::Upsert(
     const bool changed = latch.provider != provider || latch.kind != kind || latch.label != label ||
                          latch.detail != detail || latch.expires_at != expires_at ||
                          latch.instance_count != std::max(1u, instance_count) ||
-                         latch.in_grace_period != in_grace_period;
+                         latch.in_grace_period != in_grace_period || latch.turn_id != turn_id;
     latch.provider = provider;
     latch.kind = kind;
     latch.label = label;
@@ -49,11 +51,30 @@ bool LatchRegistry::Upsert(
     latch.expires_at = expires_at;
     latch.instance_count = std::max(1u, instance_count);
     latch.in_grace_period = in_grace_period;
+    latch.turn_id = turn_id;
     return changed;
 }
 
 bool LatchRegistry::Remove(const std::wstring& id) {
     return latches_.erase(id) != 0;
+}
+
+bool LatchRegistry::RemoveHookTurn(const std::wstring& id, const std::wstring& turn_id) {
+    const auto* latch = Find(id);
+    return latch != nullptr && latch->kind == LatchKind::Hook &&
+        (turn_id.empty() || latch->turn_id.empty() || latch->turn_id == turn_id) && Remove(id);
+}
+
+bool LatchRegistry::EndCodexSession(const std::wstring& base_id) {
+    if (!base_id.starts_with(L"codex:") || base_id.size() <= 6 || base_id.find(L':', 6) != std::wstring::npos) {
+        return false;
+    }
+    const auto prefix = base_id + L":";
+    return std::erase_if(latches_, [&](const auto& entry) {
+        const Latch& latch = entry.second;
+        return latch.provider == Provider::Codex && latch.kind == LatchKind::Hook &&
+            (latch.id == base_id || latch.id.starts_with(prefix));
+    }) != 0;
 }
 
 bool LatchRegistry::RemoveByKind(LatchKind kind) {
@@ -69,17 +90,23 @@ bool LatchRegistry::RemoveByKind(LatchKind kind) {
     return changed;
 }
 
-bool LatchRegistry::RemoveByProvider(Provider provider) {
-    bool changed = false;
-    for (auto iterator = latches_.begin(); iterator != latches_.end();) {
-        if (iterator->second.provider == provider) {
-            iterator = latches_.erase(iterator);
-            changed = true;
-        } else {
-            ++iterator;
-        }
-    }
-    return changed;
+namespace {
+bool IsAutomaticWork(const Latch& latch) {
+    return latch.kind == LatchKind::Hook || latch.kind == LatchKind::Detector;
+}
+}  // namespace
+
+bool LatchRegistry::RemoveAutomaticByProvider(Provider provider) {
+    return std::erase_if(latches_, [provider](const auto& entry) {
+        const auto& latch = entry.second;
+        return latch.provider == provider && (IsAutomaticWork(latch) || latch.kind == LatchKind::RestartGrace);
+    }) != 0;
+}
+
+bool LatchRegistry::HasAutomaticWork(Provider provider) const {
+    return std::any_of(latches_.begin(), latches_.end(), [provider](const auto& entry) {
+        return entry.second.provider == provider && IsAutomaticWork(entry.second);
+    });
 }
 
 bool LatchRegistry::Expire(ULONGLONG now) {

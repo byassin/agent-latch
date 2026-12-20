@@ -34,6 +34,7 @@ bool RunClaudeLifecycleSelfTests() {
         ClaudeEvent round_trip;
         if (!ParseClaudeEventMessage(Split(BuildClaudeEventMessage(parsed)), &round_trip) ||
             round_trip.name != parsed.name || round_trip.session != parsed.session ||
+            round_trip.prompt_id != parsed.prompt_id ||
             round_trip.agent != parsed.agent || round_trip.task != parsed.task ||
             round_trip.has_background_snapshot != parsed.has_background_snapshot ||
             round_trip.background.size() != parsed.background.size()) { return false; }
@@ -46,9 +47,14 @@ bool RunClaudeLifecycleSelfTests() {
     CHECK(registry.Size() == 1);
     CHECK(send(R"({"hook_event_name":"SubagentStart","session_id":"one","agent_id":"worker","agent_type":"Explore"})"));
     CHECK(registry.Size() == 2);
+    CHECK(send(R"({"hook_event_name":"PreToolUse","session_id":"one","agent_id":"worker"})"));
+    const auto* worker = registry.Find(L"claude-session:one:worker:worker");
+    CHECK(worker != nullptr && worker->label == L"Claude Code · Explore");
     // A parent Stop snapshot replaces, not duplicates, existing worker latches.
-    CHECK(send(R"({"hook_event_name":"Stop","session_id":"one","background_tasks":[{"id":"worker","type":"subagent","status":"running"}]})"));
+    CHECK(send(R"({"hook_event_name":"Stop","session_id":"one","prompt_id":"a","background_tasks":[{"id":"worker","type":"subagent","agent_type":"Plan","status":"running"}]})"));
     CHECK(registry.Size() == 1 && registry.Find(L"claude-session:one:foreground") == nullptr);
+    worker = registry.Find(L"claude-session:one:worker:worker");
+    CHECK(worker != nullptr && worker->label == L"Claude Code · Plan");
     CHECK(send(R"({"hook_event_name":"SubagentStop","session_id":"one","agent_id":"worker","background_tasks":[]})"));
     CHECK(registry.Size() == 0 && tracker.SessionCount() == 0);
     // Child tool events never create/renew a phantom foreground latch.
@@ -66,6 +72,34 @@ bool RunClaudeLifecycleSelfTests() {
     CHECK(send(R"({"hook_event_name":"SessionEnd","session_id":"one"})"));
     CHECK(registry.Size() == 1 && registry.Find(L"claude-session:one-other:foreground") != nullptr);
     CHECK(send(R"({"hook_event_name":"StopFailure","session_id":"one-other"})"));
+    CHECK(registry.Size() == 0);
+    // Interrupt runs asynchronously. A late terminal signal for the old
+    // prompt must not release a newer prompt (or replace its worker snapshot).
+    CHECK(send(R"({"hook_event_name":"UserPromptSubmit","session_id":"s","prompt_id":"first"})"));
+    CHECK(send(R"({"hook_event_name":"UserPromptSubmit","session_id":"s","prompt_id":"second"})"));
+    CHECK(send(R"({"hook_event_name":"PreToolUse","session_id":"s"})"));
+    CHECK(send(R"({"hook_event_name":"SubagentStart","session_id":"s","agent_id":"a","agent_type":"Explore"})"));
+    CHECK(send(R"({"hook_event_name":"Interrupt","session_id":"s","prompt_id":"first","source":"user","reason":"stop"})"));
+    CHECK(send(R"({"hook_event_name":"Stop","session_id":"s","prompt_id":"first","background_tasks":[]})"));
+    CHECK(send(R"({"hook_event_name":"Notification","session_id":"s","prompt_id":"first","notification_type":"idle_prompt"})"));
+    CHECK(registry.Size() == 2 && registry.Find(L"claude-session:s:foreground") != nullptr);
+    // A delayed child completion may retire its own ID, not replace the
+    // current prompt's workers with an out-of-date parent snapshot.
+    CHECK(send(R"({"hook_event_name":"SubagentStop","session_id":"s","agent_id":"old","prompt_id":"first","background_tasks":[]})"));
+    CHECK(registry.Size() == 2);
+    CHECK(send(R"({"hook_event_name":"Interrupt","session_id":"s","prompt_id":"second","reason":"permission_denied"})"));
+    CHECK(send(R"({"hook_event_name":"PostToolUse","session_id":"s","prompt_id":"second"})"));
+    CHECK(registry.Size() == 1 && registry.Find(L"claude-session:s:worker:a") != nullptr);
+    CHECK(send(R"({"hook_event_name":"SubagentStop","session_id":"s","agent_id":"a","background_tasks":[]})"));
+    CHECK(registry.Size() == 0);
+    // Clients without prompt IDs retain session-level behavior. A real
+    // quota continuation is activity; scheduled work alone is not.
+    CHECK(send(R"({"hook_event_name":"UserPromptSubmit","session_id":"s"})"));
+    CHECK(send(R"({"hook_event_name":"Interrupt","session_id":"s","source":"session"})"));
+    CHECK(registry.Size() == 0);
+    CHECK(send(R"({"hook_event_name":"Notification","session_id":"s","notification_type":"quota_auto_resume_fired"})"));
+    CHECK(registry.Size() == 1);
+    CHECK(send(R"({"hook_event_name":"Stop","session_id":"s","session_crons":[{"id":"future"}]})"));
     CHECK(registry.Size() == 0);
     // Planning tasks are not evidence of execution.
     CHECK(send(R"({"hook_event_name":"TaskCreated","session_id":"one","task_id":"todo"})"));
@@ -94,6 +128,9 @@ bool RunClaudeLifecycleSelfTests() {
     // not silently expire while a long tool/model call is still running.
     CHECK(send(R"({"hook_event_name":"UserPromptSubmit","session_id":"one"})"));
     const ULONGLONG deadline = registry.Snapshot().front().expires_at;
+    CHECK(send(R"({"hook_event_name":"TaskCompleted","session_id":"one","task_id":"todo"})"));
+    CHECK(send(R"({"hook_event_name":"TeammateIdle","session_id":"one","teammate_name":"other"})"));
+    CHECK(registry.Snapshot().front().expires_at == deadline); // No-op events do not extend fallback.
     tracker.Refresh(registry, now + 1200000, unknown);
     CHECK(registry.Size() == 1 && registry.Snapshot().front().expires_at == deadline);
     tracker.Refresh(registry, deadline, unknown);
@@ -115,6 +152,15 @@ bool RunClaudeLifecycleSelfTests() {
     CHECK(!ParseClaudeEvent(R"({"hook_event_name":"Stop","session_id":"one"} trailing)", &bad));
     CHECK(!ParseClaudeEvent(R"({"hook_event_name":"Stop","session_id":"bad\tidentity"})", &bad));
     CHECK(!ParseClaudeEvent(R"({"hook_event_name":"Notification","session_id":"one","notification_type":"permission_prompt"})", &bad));
+    CHECK(!ParseClaudeEvent(R"({"hook_event_name":"Notification","session_id":"one","notification_type":"quota_auto_resume_stale"})", &bad));
+    CHECK(!ParseClaudeEvent(R"({"hook_event_name":"Notification","session_id":"one","notification_type":"quota_auto_resume_disabled"})", &bad));
+    CHECK(!ParseClaudeEvent(R"({"hook_event_name":"Interrupt","session_id":"one","prompt_id":"bad\tidentity"})", &bad));
+    CHECK(ParseClaudeEvent(R"({"hook_event_name":"UserPromptSubmit","session_id":"one","prompt":"private","tool_input":{"prompt_id":"nested"},"prompt_id":"actual"})", &bad));
+    CHECK(bad.prompt_id == L"actual" && BuildClaudeEventMessage(bad).starts_with(L"CLAUDE3\t") &&
+          BuildClaudeEventMessage(bad).find(L"private") == std::wstring::npos);
+    CHECK(!ParseClaudeEventMessage(Split(L"CLAUDE3\tinterrupt\tone\t\t\t\t0\t0\t0"), &bad));
+    CHECK(!ParseClaudeEventMessage(Split(L"CLAUDE3\tinterrupt\tone\t\t\t\t0\t0\t0\tbad id"), &bad));
+    CHECK(ParseClaudeEventMessage(Split(L"CLAUDE2\tstop\tone\t\t\t\t0\t0\t0"), &bad) && bad.prompt_id.empty());
     CHECK(!ParseClaudeEventMessage({L"CLAUDE2"}, &bad));
     auto fields = Split(L"CLAUDE2\tstop\tone\t\t\t\t4294967296\t1\t0");
     CHECK(!ParseClaudeEventMessage(fields, &bad));

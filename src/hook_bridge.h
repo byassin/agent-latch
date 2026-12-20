@@ -16,6 +16,8 @@ enum class HookAction {
 struct HookTranslation {
     HookAction action{HookAction::None};
     std::wstring id;
+    std::wstring turn_id;
+    bool tool_event{false};
     Provider provider{Provider::External};
     std::wstring label;
     std::wstring detail;

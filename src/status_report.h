@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ui.h"
+#include "openai_ui_activity.h"
 #include <string>
 
 namespace agent_latch {
@@ -11,6 +12,7 @@ struct StatusReportState {
     bool system_request_set{false};
     bool display_request_set{false};
     ULONGLONG captured_utc_ms{0};
+    OpenAIActivitySnapshot composer;
 };
 
 // Deliberately excludes user labels, IDs, paths, prompts, logs and transcripts.

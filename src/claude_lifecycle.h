@@ -25,6 +25,7 @@ struct ClaudeWorker {
 struct ClaudeEvent {
     std::wstring name;
     std::wstring session;
+    std::wstring prompt_id;
     std::wstring agent;
     std::wstring task;
     std::wstring agent_type;
@@ -53,6 +54,7 @@ public:
 private:
     struct Session {
         bool foreground{false};
+        std::wstring foreground_prompt_id;
         ULONGLONG last_event{0};
         ClaudeOwner owner;
         std::map<std::wstring, ClaudeWorker> workers;

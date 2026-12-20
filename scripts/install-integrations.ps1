@@ -20,16 +20,20 @@ $AgentLatchPath = [System.IO.Path]::GetFullPath($AgentLatchPath)
 if (-not [string]::IsNullOrWhiteSpace($InstallMarkerPath)) {
     $InstallMarkerPath = [System.IO.Path]::GetFullPath($InstallMarkerPath)
 }
-if ($Uninstall -and
-    -not [string]::IsNullOrWhiteSpace($InstallMarkerPath) -and
-    (Test-Path -LiteralPath $InstallMarkerPath -PathType Leaf)) {
+if ($Uninstall -and -not [string]::IsNullOrWhiteSpace($InstallMarkerPath)) {
+    if (-not (Test-Path -LiteralPath $InstallMarkerPath -PathType Leaf)) {
+        Write-Host 'No managed AgentLatch integration marker. Leaving agent settings untouched.'
+        return
+    }
     try {
         $marker = [System.IO.File]::ReadAllText($InstallMarkerPath) | ConvertFrom-Json
-        if (-not [string]::IsNullOrWhiteSpace([string]$marker.ConfigRoot)) {
-            $ConfigRoot = [string]$marker.ConfigRoot
+        if ($marker.ConfigRoot -isnot [string] -or $marker.ConfigRoot -notmatch '^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)') {
+            throw 'Missing or invalid configuration root.'
         }
+        $ConfigRoot = $marker.ConfigRoot
     } catch {
-        Write-Warning "AgentLatch could not read its integration marker; using the current user profile. $($_.Exception.Message)"
+        Write-Warning 'Invalid AgentLatch integration marker. Leaving agent settings untouched.'
+        return
     }
 }
 $ConfigRoot = [System.IO.Path]::GetFullPath($ConfigRoot)
@@ -130,13 +134,19 @@ function Test-AgentLatchProviderEntry {
     if ([string]::IsNullOrWhiteSpace($Command)) {
         return $false
     }
-    $pattern = '(?i)AgentLatch\.exe"?\s+--hook\s+' + [regex]::Escape($ProviderKey) + '(?:\s|$)'
+    # Own only the exact executable/arguments we install. A substring match
+    # would also discard NotAgentLatch.exe, shell wrappers, or custom commands.
+    $pattern = '(?i)^\s*(?:&\s*)?(?:"(?:[^"]*[\\/])?AgentLatch\.exe"|(?:[^\s"]*[\\/])?AgentLatch\.exe)\s+--hook\s+' +
+        [regex]::Escape($ProviderKey) + '\s*$'
+    $arguments = @(Get-ArrayProperty $Entry 'args')
+    if ($ProviderKey -eq 'codex' -and $Command.StartsWith('cmd.exe /d /c call ', [StringComparison]::OrdinalIgnoreCase)) {
+        $Command = $Command.Substring('cmd.exe /d /c call '.Length)
+    }
     if ($Command -match $pattern) {
-        return $true
+        return $arguments.Count -eq 0
     }
 
-    $arguments = @(Get-ArrayProperty $Entry 'args')
-    if ($arguments.Count -lt 2) {
+    if ($arguments.Count -ne 2) {
         return $false
     }
     $executableName = [System.IO.Path]::GetFileName($Command)
@@ -202,7 +212,7 @@ function Update-NestedHook {
             }
             $keptCommands += $entry
         }
-        if ($Remove -and $keptCommands.Count -eq 0 -and $commands.Count -gt 0) {
+        if ($keptCommands.Count -eq 0 -and $commands.Count -gt 0) {
             continue
         }
         if ($keptCommands.Count -ne $commands.Count) {
@@ -219,7 +229,7 @@ function Update-NestedHook {
         if ($CommandArguments.Count -gt 0) {
             $handler['args'] = @($CommandArguments)
         }
-        $handler['timeout'] = 5
+        $handler['timeout'] = if ($ProviderKey -eq 'codex' -and $EventName -in @('Interrupt', 'SessionEnd')) { 3 } else { 5 }
         $updatedGroups += [pscustomobject]@{
             hooks = @([pscustomobject]$handler)
         }
@@ -364,13 +374,24 @@ function Update-AntigravityConfig {
 $providers = if ($Provider -contains 'All') { @('Codex', 'Claude', 'Cursor', 'Antigravity') } else { @($Provider | Select-Object -Unique) }
 $quotedExecutable = '"' + $AgentLatchPath + '"'
 
+if (-not $Uninstall -and $providers -contains 'Codex' -and $AgentLatchPath -match '[%$`!^&]') {
+    Write-Warning 'Skipped Codex shell hooks: use an install folder without shell expansion characters. Other integrations are unchanged by this check.'
+    $providers = @($providers | Where-Object { $_ -ne 'Codex' })
+}
 if ($providers -contains 'Codex') {
+    # A quoted path alone is a string expression in PowerShell. Use a
+    # direct command for plain paths, otherwise a quoted native argument.
+    $codexCommand = if ($AgentLatchPath -match '^[A-Za-z]:[\\A-Za-z0-9_.-]+$') {
+        "$AgentLatchPath --hook codex"
+    } else {
+        'cmd.exe /d /c call ' + $quotedExecutable + ' --hook codex'
+    }
     Update-ProviderConfig `
         -Name 'Codex' `
         -Path (Join-Path $ConfigRoot '.codex\hooks.json') `
-        -Command "$quotedExecutable --hook codex" `
+        -Command $codexCommand `
         -ProviderKey 'codex' `
-        -Events @('SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'SubagentStart', 'SubagentStop', 'Stop') `
+        -Events @('SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'SubagentStart', 'SubagentStop', 'Stop', 'Interrupt', 'SessionEnd') `
         -Direct $false
 }
 if ($providers -contains 'Claude') {
@@ -394,6 +415,7 @@ if ($providers -contains 'Claude') {
             'Notification',
             'Stop',
             'StopFailure',
+            'Interrupt',
             'SessionEnd'
         ) `
         -Direct $false
@@ -440,7 +462,7 @@ if ($hasStatusKeyOverride -or
                         args = @('--hook', 'claude')
                     } | ConvertTo-Json -Compress
                 } else {
-                    "$quotedExecutable --hook $($integration.ProviderKey)"
+                    $codexCommand
                 }
                 $previousCommand = ''
                 $existingStatus = Get-ItemProperty -Path $statusKey -ErrorAction SilentlyContinue

@@ -63,7 +63,16 @@ struct CommandLine {
             }
             return commands <= 1 && (commands == 1 || arguments.size() == 1 || Has(L"--background"));
         }
-        return commands <= 1 && (arguments.empty() || commands == 1 || Has(L"--background"));
+        if (commands > 1 || (commands == 0 && !arguments.empty() && !Has(L"--background"))) { return false; }
+        // Restrict modifiers to their owning action before any IPC or startup.
+        if (Has(L"--background") && commands != 0) { return false; }
+        if (Has(L"--restart-attempt") && !Has(L"--background") && !Has(L"--watchdog")) { return false; }
+        if ((Has(L"--hours") || Has(L"--indefinite")) && !Has(L"--keep-awake")) { return false; }
+        if (Has(L"--event") && !Has(L"--hook")) { return false; }
+        if (Has(L"--test-render-dir") && !Has(L"--self-test")) { return false; }
+        if (Has(L"--capture-theme") && !Has(L"--export-ui-screenshots")) { return false; }
+        if (Has(L"--id") && !Has(L"--release") && !Has(L"--acquire")) { return false; }
+        return Has(L"--acquire") || !(Has(L"--source") || Has(L"--label") || Has(L"--detail") || Has(L"--ttl"));
     }
 
     bool Has(const std::wstring& option) const {
@@ -103,7 +112,8 @@ bool ParseSeconds(const std::wstring& text, ULONGLONG* milliseconds) {
     }
     wchar_t* end = nullptr;
     const unsigned long long seconds = std::wcstoull(text.c_str(), &end, 10);
-    if (end == text.c_str() || *end != L'\0' || seconds > 86400) {
+    if (end == text.c_str() || *end != L'\0' || seconds == 0 || seconds > 86400 ||
+        text.find_first_not_of(L"0123456789") != std::wstring::npos) {
         return false;
     }
     *milliseconds = static_cast<ULONGLONG>(seconds) * 1000;
@@ -116,7 +126,8 @@ bool ParseDwordValue(const std::wstring& text, DWORD* value) {
     }
     wchar_t* end = nullptr;
     const unsigned long long parsed = std::wcstoull(text.c_str(), &end, 10);
-    if (end == text.c_str() || *end != L'\0' || parsed > MAXDWORD) {
+    if (end == text.c_str() || *end != L'\0' || parsed > MAXDWORD ||
+        text.find_first_not_of(L"0123456789") != std::wstring::npos) {
         return false;
     }
     *value = static_cast<DWORD>(parsed);
@@ -163,6 +174,23 @@ int NormalizeStartupContext(const CommandLine& command_line) {
 }
 
 bool RunOpenAIUiActivityContractTests() {
+    // Windows OpenAI.Codex 26.1215: current composer style and a non-product
+    // Document name. Require complete tokens, known commands and freshness.
+    const std::wstring unified_style =
+        L"size-token-button-composer flex bg-composer-primary text-composer-primary rounded-full";
+    OpenAIComposerClassifier unified;
+    const auto response = unified.Observe({L"Stop", unified_style, L"Example", true, false}, 1000);
+    if (response.state != OpenAIResponseState::Responding || response.surface != OpenAISurface::Unified ||
+        MergeOpenAIActivity(0, response, 1100, 4000).detail != L"OpenAI is responding" ||
+        MergeOpenAIActivity(2, response, 1100, 4000).active_instances != 2 ||
+        MergeOpenAIActivity(0, response, 5001, 4000).active_instances != 0 ||
+        unified.Observe({L"Send", unified_style, L"Example", false, false}, 1100).state != OpenAIResponseState::Inactive ||
+        unified.Observe({L"Stop", unified_style, L"", true, false}, 1200).state != OpenAIResponseState::Unknown ||
+        unified.Observe({L"Other", unified_style, L"Example", true, false}, 1300).state != OpenAIResponseState::Unknown ||
+        IsOpenAIComposerClass(L"size-token-button-composer bg-composer-primary") ||
+        IsOpenAIComposerClass(L"size-token-button-composer bg-composer-primary-more text-composer-primary")) {
+        return false;
+    }
     const std::wstring composer_class =
         L"inline-flex size-token-button-composer rounded-full bg-primary-solid";
     if (!IsOpenAIComposerClass(composer_class) ||
@@ -431,6 +459,23 @@ int RunSelfTests(const std::wstring& snapshot_directory) {
     const CommandLine quoted_label{{L"--acquire", L"--id", L"safe", L"--label", L"--quit"}};
     const CommandLine mixed{{L"--keep-awake", L"--indefinite", L"--quit"}};
     const CommandLine duplicate{{L"--release", L"--id", L"one", L"--id", L"two"}};
+    if (CommandLine{{L"--quit", L"--hours", L"1"}}.Valid() ||
+        CommandLine{{L"--stop-keep-awake", L"--indefinite"}}.Valid() ||
+        CommandLine{{L"--keep-awake", L"--hours", L"1", L"--id", L"unwanted"}}.Valid() ||
+        CommandLine{{L"--show", L"--test-render-dir", L"unused"}}.Valid() ||
+        CommandLine{{L"--background", L"--event", L"idle"}}.Valid() ||
+        CommandLine{{L"--startup-check", L"--capture-theme", L"dark"}}.Valid() ||
+        CommandLine{{L"--export-status", L"unused.json", L"--restart-attempt", L"1"}}.Valid() ||
+        CommandLine{{L"--release", L"--id", L"test", L"--ttl", L"10"}}.Valid() ||
+        CommandLine{{L"--hook", L"codex", L"--source", L"codex"}}.Valid()) { return 83; }
+    ULONGLONG lease_ms = 0;
+    DWORD parsed_hours = 0;
+    if (ParseDwordValue(L"+2", &parsed_hours) || ParseDwordValue(L" 2", &parsed_hours) ||
+        !ParseSeconds(L"1", &lease_ms) || lease_ms != 1000 ||
+        !ParseSeconds(L"86400", &lease_ms) || lease_ms != 86400000) { return 83; }
+    for (const auto* invalid : {L"0", L"-1", L"86401", L"+3", L"3.5", L"invalid"}) {
+        if (ParseSeconds(invalid, &lease_ms)) { return 83; }
+    }
     if (!quoted_label.Valid() || quoted_label.Has(L"--quit") || quoted_label.ValueAfter(L"--label") != L"--quit" ||
         mixed.Valid() || duplicate.Valid() || CommandLine{{L"--unknown"}}.Valid()) { return 83; }
     if (!CommandLine{{L"--startup-relay"}}.Valid() ||
@@ -453,6 +498,8 @@ int RunSelfTests(const std::wstring& snapshot_directory) {
     if (!RunManualHoursDialogTests()) { return 68; }
     if (!RunClaudeLifecycleSelfTests()) { return 67; }
     if (!RunSettingsSelfTests()) { return 66; }
+    if (!RunSleepHistoryTests()) { return 85; }
+    if (!RunIntegrationHealthTests()) { return 86; }
     if (!RunWakeSessionSelfTests()) {
         return 64;
     }
@@ -487,6 +534,32 @@ int RunSelfTests(const std::wstring& snapshot_directory) {
     if (stop.action != HookAction::Remove || stop.id != L"codex:session-1") {
         return 44;
     }
+    const auto prompt = TranslateHookEvent(Provider::Codex,
+        R"({"tool_input":{"session_id":"other","turn_id":"old","hook_event_name":"Stop"},"session_id":"s","turn_id":"new","hook_event_name":"UserPromptSubmit"})");
+    const auto interrupt = TranslateHookEvent(Provider::Codex,
+        R"({"session_id":"s","turn_id":"old","hook_event_name":"Interrupt"})");
+    const auto end = TranslateHookEvent(Provider::Codex, R"({"session_id":"s","hook_event_name":"SessionEnd"})");
+    const auto child = TranslateHookEvent(Provider::Codex,
+        R"({"session_id":"s","turn_id":"new","hook_event_name":"SubagentStart","agent_id":"child"})");
+    const auto child_tool = TranslateHookEvent(Provider::Codex,
+        R"({"session_id":"s","turn_id":"new","hook_event_name":"PreToolUse","agent_id":"child"})");
+    if (prompt.action != HookAction::Upsert || prompt.id != L"codex:s" || prompt.turn_id != L"new" ||
+        interrupt.action != HookAction::Remove || interrupt.id != prompt.id || interrupt.turn_id != L"old" ||
+        end.action != HookAction::Remove || end.id != prompt.id || !end.turn_id.empty() ||
+        child.id != L"codex:s:child" || child.id != child_tool.id || !child.turn_id.empty() ||
+        TranslateHookEvent(Provider::Codex, R"({"session_id":"s","hook_event_name":"SubagentStop"})").action != HookAction::None ||
+        TranslateHookEvent(Provider::Codex, R"({"session_id":"s","nested":{"hook_event_name":"Stop"}})").action != HookAction::None) {
+        return 85;
+    }
+    LatchRegistry turns;
+    turns.Upsert(prompt.id, Provider::Codex, LatchKind::Hook, L"Codex", L"", now, 6000, 1, false, prompt.turn_id);
+    turns.Upsert(child.id, Provider::Codex, LatchKind::Hook, L"Worker", L"", now, 6000);
+    if (turns.RemoveHookTurn(interrupt.id, interrupt.turn_id) || turns.Size() != 2 ||
+        !turns.RemoveHookTurn(prompt.id, prompt.turn_id) || turns.Size() != 1 || !turns.Find(child.id)) { return 85; }
+    turns.Upsert(L"codex:s2:child", Provider::Codex, LatchKind::Hook, L"Neighbor", L"", now, 6000);
+    turns.Upsert(L"external:s", Provider::Codex, LatchKind::External, L"Script", L"", now, 6000);
+    if (!turns.EndCodexSession(end.id) || turns.Size() != 2 || turns.Find(child.id) ||
+        !turns.Find(L"codex:s2:child") || !turns.Find(L"external:s") || turns.EndCodexSession(end.id)) { return 85; }
     const std::string_view unicode_json = R"({"value":"Agent \u2713"})";
     std::wstring unicode_value;
     if (!ExtractJsonString(unicode_json, "value", &unicode_value) || unicode_value != L"Agent ✓") {

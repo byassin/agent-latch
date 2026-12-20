@@ -8,10 +8,13 @@
 
 namespace agent_latch {
 
+inline constexpr ULONGLONG kOpenAIActivityMaximumAgeMilliseconds = 4000;
+
 enum class OpenAISurface {
     Unknown,
     ChatGPT,
     Codex,
+    Unified,
 };
 
 enum class OpenAIResponseState {

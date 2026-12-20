@@ -14,6 +14,8 @@
 #include <shellapi.h>
 
 #include <string>
+#include <atomic>
+#include <thread>
 
 namespace agent_latch {
 
@@ -46,7 +48,7 @@ private:
     bool ProcessIpcMessage(const std::wstring& message);
     void UpdateTrayIcon();
     void ShowTransitionNotification(bool active);
-    void ShowProtectionFailureNotification(DWORD error);
+    bool ShowProtectionFailureNotification(DWORD error);
     void OpenDiagnostics();
     void SaveStatusReport();
     StatusReportState StatusSnapshot() const;
@@ -58,6 +60,9 @@ private:
     void SyncManualLatch();
     DashboardState DashboardSnapshot() const;
     void ChangeProviderMode(Provider provider, DetectionMode mode);
+    void RefreshDiagnostics(DashboardPage page);
+    void CollectDiagnostics();
+    void NoteSignal(Provider provider, const wchar_t* source);
 
     HICON CreateStateIcon(COLORREF background, COLORREF foreground) const;
     bool AddTrayIcon();
@@ -77,6 +82,7 @@ private:
     bool protection_failure_alerted_{false};
     std::wstring last_latch_diagnostic_;
     std::wstring last_power_diagnostic_;
+    ULONGLONG next_power_sample_{0};
     HICON idle_icon_{nullptr};
     HICON active_icon_{nullptr};
     HICON manual_icon_{nullptr};
@@ -92,6 +98,33 @@ private:
     AgentRestartGrace restart_grace_;
     ClaudeLifecycle claude_lifecycle_;
     ManualKeepAwake manual_;
+    std::array<ProviderSignals, 5> signals_{};
+    template<typename T> struct SnapshotWorker {
+        std::shared_ptr<const T> result;
+        std::atomic_bool complete{false};
+        std::jthread thread;
+        bool Running() const { return thread.joinable(); }
+        template<typename Read>
+        void Start(Read read) {
+            complete = false;
+            thread = std::jthread([this, read = std::move(read)] {
+                try { result = std::make_shared<T>(read()); }
+                catch (...) { result.reset(); }
+                complete = true;
+            });
+        }
+        bool Collect(std::shared_ptr<const T>& destination) {
+            if (!Running() || !complete) { return false; }
+            thread.join();
+            destination = std::move(result);
+            return true;
+        }
+    };
+    SnapshotWorker<SleepHistory> reading_history_;
+    SnapshotWorker<IntegrationChecks> checking_health_;
+    std::shared_ptr<const SleepHistory> history_;
+    std::shared_ptr<const IntegrationChecks> health_;
+    std::wstring checked_at_, history_at_;
 };
 
 }  // namespace agent_latch

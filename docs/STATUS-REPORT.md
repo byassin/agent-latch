@@ -1,6 +1,6 @@
-# Local status reports — 0.6.1
+# Local status reports
 
-The JSON export was introduced in 0.6.0; 0.6.1 retains schema 1 and the same privacy boundaries.
+AgentLatch 0.7.0 adds per-agent release settings and the OpenAI composer state to schema 1. Readers should accept additional fields and tolerate missing fields in older reports.
 
 Settings has **Save status report…**, using a native Save dialog. Choose a `.json` filename in an existing writable folder. The GUI asks before replacing an existing file. A sibling temporary file and final rename prevent a failed write from truncating the previous report. Cancel does nothing; no file is uploaded or opened automatically.
 
@@ -14,16 +14,20 @@ The folder must exist. Use an ordinary absolute filesystem path ending in `.json
 
 ## Schema 1
 
-- `schema_version`, `app_version`, `captured_utc_ms`: format/version and UTC capture time.
+- `schema_version`, `app_version`, `captured_utc_ms`: format/version and UTC capture time. The timestamp is milliseconds since 1601-01-01 UTC (Windows FILETIME epoch), not Unix milliseconds.
 - `protection_requested`: whether any current latch is present.
 - `idle_sleep_request_confirmed`: requested protection plus an available handle, set system request and no reported system error.
 - `power`: actual handle availability, system/display request flags and native error codes. A request may remain set if Windows failed to clear it; do not infer actual flags from the requested setting alone.
-- `preferences`: display behavior, sign-in startup, notifications and activity release delay.
+- `preferences`: display behavior, sign-in startup, notifications and the global detector `release_delay_seconds` (180 by default).
 - `manual`: active state, until-Windows-restart choice and rounded-up remaining seconds for a timed session. Zero remaining seconds is not a duration estimate for agents.
-- `providers`: fixed provider keys, configured mode, aggregate source/instance/grace counts. Codex/Claude additionally expose whether hooks were configured and whether a hook has ever been received. A historical hook marker is not proof of current end-to-end provider health.
+- `providers`: fixed provider keys, configured mode and aggregate source/instance/grace counts. Codex and Claude additionally expose `hook_expected` (managed integration expected) and `hook_seen` (historical signal, reset when the managed command changes). Neither proves current end-to-end delivery.
+- For `codex`, `claude`, `cursor`, `opencode` and `gemini`, `release_delay_seconds` is the effective delay after detected activity, `hook_delay_seconds` is the settling delay after the last lifecycle hook ends, and `delay_overridden` is true only for an explicit per-agent choice. These describe policy even when tracking is off or a provider has no managed hook. `manual` and `external` do not have these fields.
+- Codex also reports `composer_state`: `disabled` (not in Tasks), `unavailable` (no fresh recognized indicator), `idle`, or `responding`. This describes only the recognized app control, not background tasks or whether a hook is trusted. No button name or document title is exported.
 - Provider totals group all matching leases; the separate `manual` object describes only the built-in override, not custom external leases tagged with the manual source key.
 - `limitations`: explicit reminder that this is a snapshot, not effective Windows policy or overnight qualification.
 
-The report never serializes latch labels/details/IDs, owner PIDs, paths, usernames, prompts, responses, transcripts or raw diagnostic history. It still reveals app usage counts and preferences; review it before sharing. Export logging records only success/failure.
+For example, with a global three-minute delay, a provider set to **Default** reports `180`, `5`, `false` for the three delay fields above. Setting that provider explicitly to **3 min** reports `180`, `180`, `true`. Neither setting alters ten-minute restart protection. The values are delays in seconds, not a countdown or an estimate of work remaining.
 
-Native tests exercise schema, redaction, counts, timers, failure state and atomic replacement. PowerShell parses the generated fixture as JSON. Hosted-only tests additionally exercise live IPC without changing the running manual session and verify no-overwrite/no-auto-start behavior.
+The report never serializes latch labels/details/IDs, owner PIDs, paths, usernames, prompts, responses, transcripts, raw diagnostic history, event log entries, Health check results or last-signal times. It still reveals app usage counts and preferences; review it before sharing. Export logging records only success/failure.
+
+Native tests exercise schema, redaction, counts, timers, failure state and atomic replacement. PowerShell parses the generated JSON fixture and verifies both inherited and overridden delays. Hosted-only tests additionally exercise live IPC without changing the running manual session and verify no-overwrite/no-auto-start behavior.

@@ -1,11 +1,14 @@
 #pragma once
 
 #include "settings.h"
+#include "integration_health.h"
+#include "sleep_history.h"
 #include "types.h"
 
 #include <windows.h>
 #include <commctrl.h>
 
+#include <memory>
 #include <vector>
 
 namespace agent_latch {
@@ -30,9 +33,16 @@ enum class UiAction {
     StopManual,
     OpenDiagnostics,
     SaveStatusReport,
+    CheckHealth,
+    RefreshHistory,
 };
 
-enum class DashboardPage { Overview, Agents, Settings };
+enum class DashboardPage { Overview, Agents, Health, History, Settings };
+
+struct ProviderSignals {
+    std::wstring last_hook;
+    std::wstring last_detection;
+};
 
 struct DashboardState {
     DashboardPage page{DashboardPage::Overview};
@@ -48,6 +58,13 @@ struct DashboardState {
     ULONGLONG now{0};
     std::vector<Latch> latches;
     Settings settings;
+    std::array<ProviderSignals, 5> signals{};
+    std::shared_ptr<const SleepHistory> history;
+    std::shared_ptr<const IntegrationChecks> health;
+    bool checking_health{false};
+    bool reading_history{false};
+    std::wstring checked_at;
+    std::wstring history_at;
 };
 
 class DashboardRenderer {
@@ -88,6 +105,7 @@ public:
     bool ReadProviderChange(WPARAM command, Provider* provider, DetectionMode* mode) const;
     bool ReadAppearanceChange(WPARAM command, Appearance* appearance) const;
     bool ReadReleaseDelayChange(WPARAM command, DWORD* seconds) const;
+    bool ReadProviderDelayChange(WPARAM command, Provider* provider, DWORD* seconds) const;
     bool ReadManualCommand(WPARAM command, unsigned int* hours);
     bool DrawItem(const DRAWITEMSTRUCT* item) const;
     bool MeasureItem(MEASUREITEMSTRUCT* item) const;
@@ -106,10 +124,12 @@ private:
     HWND Text(const wchar_t* text, int id, int page);
     void TextValue(int id, const std::wstring& value) const;
     HWND Find(int id) const;
+    bool ShouldShow(const Control& control) const;
     void ApplyVisibility();
     void LayoutReasonColumns();
     void UpdateReasonRows();
     void UpdateReleaseDelay();
+    void UpdateDiagnostics(bool history_changed);
     bool ReadManualDuration(unsigned int* hours) const;
     void UpdateManualControls();
     void Place(int id, int x, int y, int width, int height);
@@ -121,6 +141,7 @@ private:
     HWND parent_{nullptr};
     HWND tabs_{nullptr};
     HWND reasons_{nullptr};
+    HWND history_{nullptr};
     HWND footer_{nullptr};
     UINT dpi_{96};
     DashboardPage page_{DashboardPage::Overview};

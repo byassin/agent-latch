@@ -46,7 +46,10 @@ private:
 };
 
 ULONGLONG UtcMilliseconds();
-bool HoldFinalHookRelease(LatchRegistry& registry, Provider provider, ULONGLONG now);
+bool HoldFinalHookRelease(LatchRegistry& registry, Provider provider, ULONGLONG now,
+                          const Settings& settings);
+void AdjustHookReleaseDelay(LatchRegistry& registry, Provider provider, ULONGLONG now,
+                            const Settings& settings);
 bool RunWakeSessionSelfTests();
 
 }  // namespace agent_latch

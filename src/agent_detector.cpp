@@ -1,4 +1,6 @@
 #include "agent_detector.h"
+#include "json_metadata.h"
+#include "settings.h"
 
 #include <tlhelp32.h>
 
@@ -26,83 +28,8 @@ constexpr ULONGLONG kCodexProcessStartTolerance = 5 * kFileTimeTicksPerSecond;
 constexpr std::streamoff kCodexReadBlockBytes = 64 * 1024;
 constexpr std::streamoff kCodexReadOverlapBytes = 256;
 
-void SkipJsonSpace(std::string_view json, std::size_t* offset) {
-    while (*offset < json.size() && std::isspace(static_cast<unsigned char>(json[*offset]))) { ++*offset; }
-}
-
-bool SkipJsonValue(std::string_view json, std::size_t* offset, unsigned int depth = 0) {
-    SkipJsonSpace(json, offset);
-    if (*offset >= json.size() || depth > 64) { return false; }
-    const char first = json[(*offset)++];
-    if (first == '"') {
-        while (*offset < json.size()) {
-            const char ch = json[(*offset)++];
-            if (ch == '"') { return true; }
-            if (static_cast<unsigned char>(ch) < 32) { return false; }
-            if (ch == '\\') {
-                if (*offset >= json.size()) { return false; }
-                ++*offset;
-            }
-        }
-        return false;
-    }
-    if (first == '{' || first == '[') {
-        const char end = first == '{' ? '}' : ']';
-        SkipJsonSpace(json, offset);
-        if (*offset < json.size() && json[*offset] == end) { ++*offset; return true; }
-        for (;;) {
-            if (first == '{') {
-                SkipJsonSpace(json, offset);
-                if (*offset >= json.size() || json[*offset] != '"' || !SkipJsonValue(json, offset, depth + 1)) { return false; }
-                SkipJsonSpace(json, offset);
-                if (*offset >= json.size() || json[(*offset)++] != ':') { return false; }
-            }
-            if (!SkipJsonValue(json, offset, depth + 1)) { return false; }
-            SkipJsonSpace(json, offset);
-            if (*offset >= json.size()) { return false; }
-            const char next = json[(*offset)++];
-            if (next == end) { return true; }
-            if (next != ',') { return false; }
-        }
-    }
-    const std::size_t start = *offset - 1;
-    while (*offset < json.size() && json[*offset] != ',' && json[*offset] != ']' && json[*offset] != '}' &&
-           !std::isspace(static_cast<unsigned char>(json[*offset]))) { ++*offset; }
-    const auto token = json.substr(start, *offset - start);
-    return token == "true" || token == "false" || token == "null" ||
-        (!token.empty() && (token.front() == '-' || std::isdigit(static_cast<unsigned char>(token.front()))));
-}
-
-// Inspect direct metadata members, not strings or nested tool-input objects.
-// Return the value's start without requiring its whole value to fit in a read
-// block: lifecycle payloads may contain a large final message after their type.
-std::string_view DirectJsonValue(std::string_view json, std::string_view field) {
-    std::size_t offset = 0;
-    SkipJsonSpace(json, &offset);
-    if (offset >= json.size() || json[offset++] != '{') { return {}; }
-    for (;;) {
-        SkipJsonSpace(json, &offset);
-        const std::size_t key_start = offset;
-        if (offset >= json.size() || json[offset] != '"' || !SkipJsonValue(json, &offset)) { return {}; }
-        const auto key = json.substr(key_start, offset - key_start);
-        SkipJsonSpace(json, &offset);
-        if (offset >= json.size() || json[offset++] != ':') { return {}; }
-        SkipJsonSpace(json, &offset);
-        if (key.size() == field.size() + 2 && key.substr(1, field.size()) == field) {
-            return json.substr(offset);
-        }
-        if (!SkipJsonValue(json, &offset)) { return {}; }
-        SkipJsonSpace(json, &offset);
-        if (offset >= json.size() || json[offset++] != ',') { return {}; }
-    }
-}
-
-std::string_view DirectJsonString(std::string_view json, std::string_view field) {
-    const auto value = DirectJsonValue(json, field);
-    std::size_t length = 0;
-    if (value.empty() || value.front() != '"' || !SkipJsonValue(value, &length)) { return {}; }
-    return value.substr(1, length - 2);
-}
+using metadata::DirectJsonString;
+using metadata::DirectJsonValue;
 
 CodexSessionLifecycle CodexLifecycleRecord(std::string_view record) {
     if (DirectJsonString(record, "type") != "event_msg") { return CodexSessionLifecycle::Unknown; }
@@ -269,7 +196,13 @@ std::vector<ProcessEntry> SnapshotProcesses() {
             process.pid = entry.th32ProcessID;
             process.parent_pid = entry.th32ParentProcessID;
             process.executable = entry.szExeFile;
-            process.executable_path = ReadProcessPath(process.pid);
+            // Only these executable names need path-based classification.
+            // Opening every process on every heartbeat is expensive.
+            if (_wcsicmp(entry.szExeFile, L"ChatGPT.exe") == 0 ||
+                _wcsicmp(entry.szExeFile, L"codex.exe") == 0 ||
+                _wcsicmp(entry.szExeFile, L"claude.exe") == 0) {
+                process.executable_path = ReadProcessPath(process.pid);
+            }
             const ProcessClassification classification =
                 ClassifyAgentProcess(process.executable, process.executable_path);
             process.provider = classification.provider;
@@ -578,13 +511,28 @@ unsigned int AgentDetector::ScanCodexSessionDirectory(
     return active_count;
 }
 
-std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, DWORD grace_seconds) {
+void AgentDetector::ApplyProviderDelay(DetectionResult& result, ULONGLONG now, const Settings& settings) {
+    const Provider provider = result.provider;
+    const int index = ProviderIndex(provider);
+    const auto activity = last_activity_.find(index);
+    result.last_activity = activity == last_activity_.end() ? 0 : activity->second;
+    if (settings.ProviderMode(provider) != DetectionMode::Tasks || !settings.UseProcessActivityFallback(provider)) {
+        result.last_activity = 0;
+    }
+    ApplyDetectionGrace(&result, now, settings.EffectiveDelay(provider));
+    // A longer setting can adjust a running countdown, but must never bring
+    // back a finished task or replay activity collected in Off/Open mode.
+    if (!result.recently_active) { last_activity_.erase(index); }
+}
+
+std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, const Settings& settings) {
+    const bool track_openai_tasks = settings.codex_mode == DetectionMode::Tasks;
     std::vector<ProcessEntry> processes = SnapshotProcesses();
     NormalizeProcessTree(&processes);
 
     std::vector<DWORD> packaged_openai_process_ids;
     for (const ProcessEntry& process : processes) {
-        if (process.is_provider_root && process.provider == Provider::Codex &&
+        if (track_openai_tasks && process.is_provider_root && process.provider == Provider::Codex &&
             !process.activity_capable && _wcsicmp(process.executable.c_str(), L"ChatGPT.exe") == 0 &&
             ContainsCaseInsensitive(process.executable_path, L"\\WindowsApps\\OpenAI.Codex_")) {
             packaged_openai_process_ids.push_back(process.pid);
@@ -594,7 +542,7 @@ std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, DWORD grace_seco
 
     ULONGLONG codex_desktop_creation_time = 0;
     for (const ProcessEntry& process : processes) {
-        if (process.provider != Provider::Codex || !process.is_provider_root ||
+        if (!track_openai_tasks || process.provider != Provider::Codex || !process.is_provider_root ||
             process.activity_capable || process.creation_time == 0 ||
             !ContainsCaseInsensitive(process.executable_path, L"\\WindowsApps\\OpenAI.Codex_")) {
             continue;
@@ -605,7 +553,6 @@ std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, DWORD grace_seco
     }
     const unsigned int active_codex_tasks =
         ScanCodexDesktopSessions(now, codex_desktop_creation_time);
-    constexpr ULONGLONG kOpenAIActivityMaximumAgeMilliseconds = 4000;
     const OpenAIMergedActivity openai_activity = MergeOpenAIActivity(
         active_codex_tasks,
         openai_probe_.Snapshot(),
@@ -631,7 +578,7 @@ std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, DWORD grace_seco
                 ++activity_root_counts[ProviderIndex(process.provider)];
             }
         }
-        if (!process.activity_capable) {
+        if (!process.activity_capable || (!track_openai_tasks && process.provider == Provider::Codex)) {
             continue;
         }
 
@@ -653,7 +600,7 @@ std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, DWORD grace_seco
                                            ? metric.io_bytes - previous->second.io_bytes
                                            : 0;
             active = cpu_delta >= kMinimumCpuDelta || io_delta >= kMinimumIoDelta;
-        } else if (initialized_) {
+        } else if (initialized_ && (process.provider != Provider::Codex || tracked_openai_tasks_)) {
             active = true;
         }
 
@@ -664,6 +611,7 @@ std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, DWORD grace_seco
     }
 
     previous_metrics_ = std::move(current_metrics);
+    tracked_openai_tasks_ = track_openai_tasks;
     initialized_ = true;
 
     static constexpr std::array<Provider, 5> providers = {
@@ -683,8 +631,6 @@ std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, DWORD grace_seco
         result.activity_capable_instances = activity_root_counts[ProviderIndex(provider)];
         result.active_task_instances = 0;
         result.process_activity_observed = active_process_providers.contains(ProviderIndex(provider));
-        const auto activity = last_activity_.find(ProviderIndex(provider));
-        result.last_activity = activity == last_activity_.end() ? 0 : activity->second;
 
         std::wostringstream open_detail;
         if (result.running_instances == 1) {
@@ -697,7 +643,7 @@ std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, DWORD grace_seco
         if (provider == Provider::Codex) {
             ApplyOpenAIActivityToDetectionResult(&result, openai_activity, now);
         }
-        ApplyDetectionGrace(&result, now, grace_seconds);
+        ApplyProviderDelay(result, now, settings);
         if (result.activity_detail.empty()) {
             std::wostringstream activity_detail;
             if (result.activity_capable_instances > 0) {
@@ -716,6 +662,34 @@ std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, DWORD grace_seco
 }
 
 bool RunAgentDetectorSelfTests() {
+    {
+        AgentDetector detector;
+        Settings settings;
+        settings.activity_grace_seconds = 90;
+        settings.SetProviderDelay(Provider::Codex, 30);
+        settings.SetProviderDelay(Provider::Cursor, 600);
+        DetectionResult codex, cursor, inherited;
+        codex.provider = Provider::Codex;
+        cursor.provider = Provider::Cursor;
+        inherited.provider = Provider::OpenCode;
+        for (auto* sample : {&codex, &cursor, &inherited}) {
+            sample->running_instances = 1;
+            detector.last_activity_[ProviderIndex(sample->provider)] = 1000;
+            detector.ApplyProviderDelay(*sample, 31000, settings);
+        }
+        if (codex.recently_active || !cursor.in_grace_period || cursor.grace_remaining_milliseconds != 570000 ||
+            !inherited.in_grace_period || inherited.grace_remaining_milliseconds != 60000) { return false; }
+        settings.SetProviderDelay(Provider::Codex, 1800);
+        settings.SetProviderDelay(Provider::Cursor, 60);
+        detector.ApplyProviderDelay(codex, 32000, settings);
+        detector.ApplyProviderDelay(cursor, 32000, settings);
+        if (codex.recently_active || cursor.grace_remaining_milliseconds != 29000) { return false; }
+        settings.cursor_mode = DetectionMode::Off;
+        detector.ApplyProviderDelay(cursor, 33000, settings);
+        settings.cursor_mode = DetectionMode::Tasks;
+        detector.ApplyProviderDelay(cursor, 34000, settings);
+        if (cursor.recently_active) { return false; }
+    }
     struct LifecycleCase { std::string_view json; CodexSessionLifecycle expected; };
     constexpr LifecycleCase lifecycle_cases[] = {
         {R"({"type":"event_msg","payload":{"type":"task_started"}}

@@ -26,7 +26,11 @@ if ($process.ExitCode -ne 0) {
     throw "AgentLatch capture failed with exit code $($process.ExitCode). Update the running app if its IPC is older."
 }
 Add-Type -AssemblyName System.Drawing
-foreach ($name in @('dashboard.png', 'agents.png', 'settings.png')) {
+$pages = @('dashboard.png', 'agents.png', 'settings.png')
+if ((Get-Item -LiteralPath $AgentLatchPath).VersionInfo.FileVersionRaw -ge [version]'0.7.0.0') {
+    $pages += @('health.png', 'history.png')
+}
+foreach ($name in $pages) {
     $path = Join-Path $OutputDirectory $name
     $image = [System.Drawing.Image]::FromFile($path)
     try {

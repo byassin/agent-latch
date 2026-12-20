@@ -10,14 +10,33 @@ unsigned int ManualHoursFromDialogResult(INT_PTR result) {
         ? static_cast<unsigned int>(result - kManualHoursDialogAcceptedBase) : 0;
 }
 
-bool HoldFinalHookRelease(LatchRegistry& registry, Provider provider, ULONGLONG now) {
+bool HoldFinalHookRelease(LatchRegistry& registry, Provider provider, ULONGLONG now,
+                          const Settings& settings) {
     for (const Latch& latch : registry.Snapshot()) {
         if (latch.provider == provider && latch.kind == LatchKind::Hook) { return false; }
     }
-    registry.Upsert(L"hook-settle:" + std::wstring(ProviderKey(provider)), provider,
+    const std::wstring id = L"hook-settle:" + std::wstring(ProviderKey(provider));
+    // Duplicate completions must not slide the last worker's deadline.
+    if (registry.Find(id)) { return false; }
+    registry.Upsert(id, provider,
         LatchKind::Detector, std::wstring(ProviderShortName(provider)) + L" · release grace",
-        L"Settling the final lifecycle event", now, 5000, 1, true);
+        L"Settling the final lifecycle event", now, settings.HookDelay(provider) * 1000ULL, 1, true);
     return true;
+}
+
+void AdjustHookReleaseDelay(LatchRegistry& registry, Provider provider, ULONGLONG now,
+                            const Settings& settings) {
+    const std::wstring id = L"hook-settle:" + std::wstring(ProviderKey(provider));
+    const Latch* settling = registry.Find(id);
+    if (!settling || settling->kind != LatchKind::Detector || !settling->in_grace_period) { return; }
+    // Anchor to completion, never to when the user opened the dropdown.
+    const ULONGLONG deadline = settling->created_at + settings.HookDelay(provider) * 1000ULL;
+    if (now >= deadline || now >= settling->expires_at) {
+        registry.Remove(id);
+        return;
+    }
+    registry.Upsert(id, provider, settling->kind, settling->label, settling->detail,
+                    now, deadline - now, 1, true);
 }
 
 ULONGLONG AgentRestartGrace::Update(Provider provider, DetectionMode mode, bool present,
@@ -102,6 +121,16 @@ bool RunWakeSessionSelfTests() {
     }
     AgentRestartGrace grace;
     constexpr Provider provider = Provider::ClaudeCode;
+    LatchRegistry mixed;
+    mixed.Upsert(L"external:build", provider, LatchKind::External, L"Build", L"", 1000, 30000);
+    mixed.Upsert(L"restart:claude", provider, LatchKind::RestartGrace, L"Grace", L"", 1000, 600000);
+    if (mixed.HasAutomaticWork(provider)) { return false; }
+    mixed.Upsert(L"detector:claude", provider, LatchKind::Detector, L"Claude", L"", 1000, 0);
+    mixed.Upsert(L"claude:worker", provider, LatchKind::Hook, L"Worker", L"", 1000, 0);
+    mixed.Upsert(L"codex:other", Provider::Codex, LatchKind::Hook, L"Codex", L"", 1000, 0);
+    if (!mixed.HasAutomaticWork(provider) || !mixed.RemoveAutomaticByProvider(provider) ||
+        mixed.HasAutomaticWork(provider) || mixed.Size() != 2 || !mixed.HasAutomaticWork(Provider::Codex) ||
+        !mixed.Find(L"external:build") || mixed.Expire(30999) || !mixed.Expire(31000)) { return false; }
     constexpr DetectionMode open = DetectionMode::Open;
     if (grace.Update(provider, open, false, false, 1000) != 0 ||
         grace.Update(provider, open, true, true, 2000) != 0 ||
@@ -137,6 +166,31 @@ bool RunWakeSessionSelfTests() {
     grace.Update(Provider::Codex, open, true, true, 1000);
     if (grace.Update(Provider::Codex, open, false, false, 2000) != 602000 ||
         grace.Update(provider, tasks, false, false, 923000) != 1522000) { return false; }
+
+    // Independent detector/hook delays do not change restart or manual policy.
+    Settings delays;
+    delays.SetProviderDelay(provider, 900);
+    delays.SetProviderDelay(Provider::Codex, 30);
+    LatchRegistry pending;
+    pending.Upsert(L"claude:worker", provider, LatchKind::Hook, L"Worker", L"", 1000, 0);
+    if (HoldFinalHookRelease(pending, provider, 2000, delays) ||
+        !HoldFinalHookRelease(pending, Provider::Codex, 2000, delays)) { return false; }
+    pending.Remove(L"claude:worker");
+    if (!HoldFinalHookRelease(pending, provider, 3000, delays) ||
+        HoldFinalHookRelease(pending, provider, 5000, delays) ||
+        pending.Expire(31999) || !pending.Expire(32000) || pending.Size() != 1 ||
+        !pending.Find(L"hook-settle:claude") || pending.Find(L"hook-settle:claude")->expires_at != 903000) {
+        return false;
+    }
+    delays.SetProviderDelay(provider, 60);
+    AdjustHookReleaseDelay(pending, provider, 33000, delays);
+    if (pending.Expire(62999) || !pending.Expire(63000) || pending.IsActive()) { return false; }
+    delays.SetProviderDelay(provider, 300);
+    AdjustHookReleaseDelay(pending, provider, 64000, delays);
+    if (pending.IsActive() || !HoldFinalHookRelease(pending, provider, 65000, delays)) { return false; }
+    delays.SetProviderDelay(provider, Settings::kInheritDelay);
+    AdjustHookReleaseDelay(pending, provider, 71000, delays);
+    if (pending.IsActive()) { return false; }
 
     ManualKeepAwake manual;
     ManualKeepAwake maximum;
@@ -181,11 +235,12 @@ bool RunWakeSessionSelfTests() {
     if (!power.Apply(registry.IsActive(), false) || power.IsSystemRequired()) { return false; }
 
     registry.Upsert(L"hook", provider, LatchKind::Hook, L"Claude", L"", 1000, 0);
-    if (HoldFinalHookRelease(registry, provider, 2000)) { return false; }
+    Settings defaults;
+    if (HoldFinalHookRelease(registry, provider, 2000, defaults)) { return false; }
     AgentRestartGrace ordering;
     ordering.Update(provider, tasks, true, true, 1000);
     registry.Remove(L"hook");
-    if (!HoldFinalHookRelease(registry, provider, 2000) ||
+    if (!HoldFinalHookRelease(registry, provider, 2000, defaults) ||
         !power.Apply(registry.IsActive(), false) || !power.IsSystemRequired()) { return false; }
     ordering.Update(provider, tasks, true, true, 2000);
     const ULONGLONG restart_deadline = ordering.Update(provider, tasks, false, false, 4000);

@@ -81,6 +81,11 @@ try {
     & $installer -InstallDirectory $installDirectory -ConfigRoot $configRoot -NoStop -NoLaunch
 
     $installedExecutable = [System.IO.Path]::GetFullPath((Join-Path $installDirectory 'AgentLatch.exe'))
+    $expectedCodex = if ($installedExecutable -match '^[A-Za-z]:[\\A-Za-z0-9_.-]+$') {
+        "$installedExecutable --hook codex"
+    } else {
+        'cmd.exe /d /c call "' + $installedExecutable + '" --hook codex'
+    }
     if (-not (Test-Path -LiteralPath $installedExecutable -PathType Leaf)) {
         throw 'The normal installer did not copy AgentLatch.exe.'
     }
@@ -98,6 +103,7 @@ try {
             Count-ExecCommand $config $installedExecutable @('--hook', 'claude')
         } else {
             $commandPrefix = '"' + $installedExecutable + '" --hook ' + $entry.Provider
+            if ($entry.Provider -eq 'codex') { $commandPrefix = $expectedCodex }
             Count-CommandPrefix $config $commandPrefix
         }
         if ($hookCount -lt 1) {
@@ -106,6 +112,7 @@ try {
     }
 
     New-Item -Path $startupTestKey -Force | Out-Null
+    New-ItemProperty -LiteralPath $startupTestKey -Name OtherApp -Value 'preserve me' -PropertyType String | Out-Null
     $unrelatedStartup = '"C:\Keep\UnrelatedAgentLatch.exe" --background'
     New-ItemProperty -Path $startupTestKey -Name AgentLatch -Value $unrelatedStartup -PropertyType String -Force | Out-Null
     & (Join-Path $installDirectory 'uninstall.ps1') `
@@ -131,6 +138,7 @@ try {
             Count-ExecCommand $config $installedExecutable @('--hook', 'claude')
         } else {
             $commandPrefix = '"' + $installedExecutable + '" --hook ' + $entry.Provider
+            if ($entry.Provider -eq 'codex') { $commandPrefix = $expectedCodex }
             Count-CommandPrefix $config $commandPrefix
         }
         if ($hookCount -ne 0) {
@@ -138,16 +146,27 @@ try {
         }
     }
 
-    $skipInstallDirectory = Join-Path $testRoot 'installed-skip-hooks'
+    $skipInstallDirectory = Join-Path $testRoot 'shared [test] folder'
     $skipConfigRoot = Join-Path $testRoot 'config-skip-hooks'
-    & $installer `
-        -InstallDirectory $skipInstallDirectory `
-        -ConfigRoot $skipConfigRoot `
-        -SkipHooks `
-        -NoStop `
-        -NoLaunch `
-        -StartWithWindows `
-        -StartupRegistryPath $startupTestKey
+    $otherDirectory = Join-Path $skipInstallDirectory 'other'
+    [IO.Directory]::CreateDirectory($otherDirectory) | Out-Null
+    $sentinel = Join-Path $otherDirectory 'keep.txt'
+    [IO.File]::WriteAllText($sentinel, 'preserve me')
+    $skipParameters = @{
+        InstallDirectory = $skipInstallDirectory
+        ConfigRoot = $skipConfigRoot
+        SkipHooks = $true
+        NoStop = $true
+        NoLaunch = $true
+        StartWithWindows = $true
+        StartupRegistryPath = $startupTestKey
+    }
+    # First install and in-place upgrade must both leave unrelated Run values.
+    & $installer @skipParameters
+    & $installer @skipParameters
+    if ((Get-ItemPropertyValue -LiteralPath $startupTestKey -Name OtherApp) -ne 'preserve me') {
+        throw 'Portable startup registration overwrote another application.'
+    }
     if (-not (Test-Path -LiteralPath (Join-Path $skipInstallDirectory 'AgentLatch.exe') -PathType Leaf)) {
         throw 'The process-only installer did not copy AgentLatch.exe.'
     }
@@ -167,6 +186,52 @@ try {
     $remainingStartup = (Get-ItemProperty -Path $startupTestKey -ErrorAction SilentlyContinue).PSObject.Properties['AgentLatch']
     if ($null -ne $remainingStartup) {
         throw 'The uninstaller did not remove its matching isolated startup entry.'
+    }
+    if ((Get-ItemPropertyValue -LiteralPath $startupTestKey -Name OtherApp) -ne 'preserve me' -or
+        [IO.File]::ReadAllText($sentinel) -ne 'preserve me') {
+        throw 'Portable removal damaged unrelated startup values or files.'
+    }
+    foreach ($file in @('AgentLatch.exe', 'install-integrations.ps1', 'uninstall.ps1')) {
+        if (Test-Path -LiteralPath (Join-Path $skipInstallDirectory $file)) {
+            throw "The uninstaller left behind $file."
+        }
+    }
+    # Removing without any startup value is normal. Missing or misnamed
+    # installations must fail before touching startup entries or other files.
+    $skipParameters.StartWithWindows = $false
+    & $installer @skipParameters
+    $uninstallParameters = @{
+        InstallDirectory = $skipInstallDirectory
+        ConfigRoot = $skipConfigRoot
+        KeepHooks = $true
+        NoStop = $true
+        StartupRegistryPath = $startupTestKey
+        Confirm = $false
+    }
+    $uninstall = Join-Path $releaseScripts 'uninstall.ps1'
+    $unrelatedScript = Join-Path $skipInstallDirectory 'uninstall.ps1'
+    [IO.File]::WriteAllText($unrelatedScript, '# Different app')
+    $refused = $false
+    try { & $installer @skipParameters } catch { $refused = $true }
+    if (-not $refused) { throw 'Install did not reject an unrelated script collision.' }
+    & $uninstall @uninstallParameters
+    if ([IO.File]::ReadAllText($unrelatedScript) -ne '# Different app') {
+        throw 'Portable removal deleted or changed an unrelated uninstall script.'
+    }
+    foreach ($wrongFile in @($false, $true)) {
+        if ($wrongFile) {
+            [IO.File]::WriteAllText((Join-Path $skipInstallDirectory 'AgentLatch.exe'), 'not the app')
+        }
+        $refused = $false
+        try { & $uninstall @uninstallParameters } catch { $refused = $true }
+        if (-not $refused -or [IO.File]::ReadAllText($sentinel) -ne 'preserve me') {
+            throw 'Uninstall must refuse a directory without a valid AgentLatch executable.'
+        }
+    }
+    $refused = $false
+    try { & $installer @skipParameters } catch { $refused = $true }
+    if (-not $refused -or [IO.File]::ReadAllText((Join-Path $skipInstallDirectory 'AgentLatch.exe')) -ne 'not the app') {
+        throw 'Install must refuse to replace an unrelated executable.'
     }
 
     Write-Host 'Default installer tests passed.'
