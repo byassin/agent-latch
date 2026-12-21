@@ -20,7 +20,9 @@ public:
         ULONGLONG ttl_milliseconds,
         unsigned int instance_count = 1,
         bool in_grace_period = false,
-        const std::wstring& turn_id = {});
+        const std::wstring& turn_id = {},
+        const std::vector<std::wstring>& codex_session_ids = {},
+        ChatSignal chat_signal = ChatSignal::None);
 
     bool Remove(const std::wstring& id);
     bool RemoveHookTurn(const std::wstring& id, const std::wstring& turn_id);
@@ -36,7 +38,10 @@ public:
     std::size_t ActiveInstanceCount() const;
     bool HasKind(LatchKind kind) const;
     const Latch* Find(const std::wstring& id) const;
+    // Reconciliation uses the raw leases; counts, UI and reports use the
+    // correlated view. Neither operation alters a power/request deadline.
     std::vector<Latch> Snapshot() const;
+    std::vector<Latch> ActivitySnapshot() const;
 
 private:
     std::unordered_map<std::wstring, Latch> latches_;

@@ -199,6 +199,7 @@ std::wstring LatchDiagnosticDetail(const std::vector<Latch>& latches) {
 }  // namespace
 
 std::wstring DetectorLatchLabel(const DetectionResult& result, DetectionMode mode) {
+    if (mode == DetectionMode::Tasks && result.chat_hidden) { return L"ChatGPT · reply hidden"; }
     if (mode == DetectionMode::Tasks && result.in_grace_period) {
         return std::wstring(ProviderShortName(result.provider)) + L" · release grace";
     }
@@ -426,7 +427,7 @@ DashboardState AgentLatchApp::DashboardSnapshot() const {
     state.manual_active = manual_.Active();
     state.manual_deadline = manual_.Deadline();
     state.now = GetTickCount64();
-    state.latches = latches_.Snapshot();
+    state.latches = latches_.ActivitySnapshot();
     state.settings = settings_;
     state.signals = signals_;
     state.history = history_;
@@ -617,7 +618,8 @@ void AgentLatchApp::UpdateDetectorLatches() {
         if (should_latch) {
             const bool task_mode = mode == DetectionMode::Tasks;
             if (!task_mode || !result.in_grace_period) {
-                NoteSignal(result.provider, !task_mode ? L"Open" : result.provider == Provider::ChatGPT ? L"Reply" :
+                NoteSignal(result.provider, !task_mode ? L"Open" : result.chat_background ? L"Background" :
+                    result.provider == Provider::ChatGPT ? L"Reply" :
                     result.active_task_instances ? L"Task" : L"Process");
             }
             const unsigned int instance_count = DetectorLatchInstanceCount(result, mode);
@@ -630,7 +632,9 @@ void AgentLatchApp::UpdateDetectorLatches() {
                 now,
                 task_mode && result.in_grace_period ? result.grace_remaining_milliseconds : 0,
                 instance_count,
-                task_mode && result.in_grace_period);
+                task_mode && result.in_grace_period, {}, result.codex_session_ids,
+                result.chat_hidden ? ChatSignal::Hidden :
+                result.chat_background ? ChatSignal::Background : ChatSignal::None);
         } else {
             if (latches_.Find(id) != nullptr) {
                 diagnostics_.Write(L"detector_released", std::wstring(L"provider=") +
@@ -668,7 +672,7 @@ void AgentLatchApp::UpdateDetectorLatches() {
 
 void AgentLatchApp::ReconcilePowerState() {
     const bool active = latches_.IsActive();
-    const std::vector<Latch> snapshot = latches_.Snapshot();
+    const std::vector<Latch> snapshot = latches_.ActivitySnapshot();
     const std::wstring latch_detail = LatchDiagnosticDetail(snapshot);
     const ULONGLONG sample_time = GetTickCount64();
     if (latch_detail != last_latch_diagnostic_ || sample_time >= next_power_sample_) {

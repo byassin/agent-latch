@@ -652,7 +652,7 @@ int RunSelfTests(const std::wstring& snapshot_directory) {
         return 56;
     }
 
-    if (!RunOpenAIUiActivityContractTests()) {
+    if (!RunOpenAIUiActivityContractTests() || !RunOpenAIBurstTests()) {
         return 57;
     }
     if (!RunDetectorGraceContractTests()) {

@@ -47,6 +47,7 @@ struct Settings {
     void SetProviderDelay(Provider provider, DWORD seconds);
     DWORD ProviderDelayOverride(Provider provider) const;
     DWORD EffectiveDelay(Provider provider) const;
+    DWORD HiddenChatDelay() const;
     DWORD HookDelay(Provider provider) const;
     bool RefreshIntegrationStatus();
     bool MarkHookSeen(Provider provider);

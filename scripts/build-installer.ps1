@@ -6,7 +6,7 @@ param(
     [ValidateSet('x64', 'ARM64')]
     [string]$Architecture = 'x64',
 
-    [string]$Version = '0.7.1',
+    [string]$Version = '0.7.2',
 
     [string]$OutputDirectory,
 

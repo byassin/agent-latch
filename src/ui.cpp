@@ -97,6 +97,15 @@ std::wstring ProviderDetail(Provider provider, const DashboardState& state) {
     if (mode == DetectionMode::Off) { return L"Not monitored"; }
     const std::wstring status = ProviderTrackingStatus(provider, mode, state.latches);
     if (status == L"OPEN") { return L"App open"; }
+    if (provider == Provider::ChatGPT) {
+        for (const auto& latch : state.latches) {
+            if (latch.provider != provider) { continue; }
+            if (latch.chat_signal == ChatSignal::Background) { return L"Reply running in background"; }
+            if (latch.chat_signal == ChatSignal::Hidden) {
+                return L"Hidden · " + ReleaseCountdown(latch.expires_at, state.now);
+            }
+        }
+    }
     if (status == L"RUNNING") { return L"Activity detected"; }
     if (status == L"GRACE") {
         if (const auto* final = FinalGrace(state.latches, provider)) {
@@ -113,6 +122,8 @@ std::wstring ProviderDetail(Provider provider, const DashboardState& state) {
 }
 
 const wchar_t* Signal(const Latch& latch) {
+    if (latch.chat_signal == ChatSignal::Background) { return L"Background"; }
+    if (latch.chat_signal == ChatSignal::Hidden) { return L"Safety hold"; }
     if (latch.kind == LatchKind::RestartGrace) { return L"Restart grace"; }
     if (latch.id.starts_with(L"hook-settle:")) { return L"Hook settling"; }
     if (latch.in_grace_period) { return L"Release grace"; }

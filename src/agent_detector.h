@@ -23,10 +23,13 @@ struct DetectionResult {
     bool process_activity_observed{false};
     bool recently_active{false};
     bool in_grace_period{false};
+    bool chat_background{false};
+    bool chat_hidden{false};
     ULONGLONG grace_remaining_milliseconds{0};
     ULONGLONG last_activity{0};
     std::wstring open_detail;
     std::wstring activity_detail;
+    std::vector<std::wstring> codex_session_ids;
 };
 
 void ApplyOpenAIActivityToDetectionResult(
@@ -81,6 +84,9 @@ private:
     std::unordered_map<int, ULONGLONG> last_activity_;
     std::unordered_map<std::wstring, CodexSessionMetric> codex_sessions_;
     std::vector<std::wstring> codex_candidate_paths_;
+    std::vector<std::wstring> active_codex_ids_;
+    ULONGLONG last_chat_response_{0};
+    ULONGLONG chat_disabled_at_{0};
     ULONGLONG next_codex_discovery_at_{0};
     OpenAIUnifiedActivityProbe openai_probe_;
 };

@@ -1,8 +1,8 @@
 # Interface guide
 
-This guide describes **AgentLatch 0.7.1**. See the [manual/activity walkthrough](UI-UPDATE.md) and [review notes](REVIEW.md).
+This guide describes **AgentLatch 0.7.2**. See the [manual/activity walkthrough](UI-UPDATE.md) and [review notes](REVIEW.md).
 
-AgentLatch uses Windows common controls: standard tabs, buttons, dropdowns, checkboxes, an activity table and a status bar. It remains a small Win32 tray utility, without a web runtime or an added UI framework. The images below render 0.7.1 controls off-screen with illustrative test activity.
+AgentLatch uses Windows common controls: standard tabs, buttons, dropdowns, checkboxes, an activity table and a status bar. It remains a small Win32 tray utility, without a web runtime or an added UI framework. The images below render 0.7.2 controls off-screen with illustrative test activity.
 
 Windows owns the title bar, app icon, minimize/maximize/close buttons, system menu, resize border and window snapping. There is no custom caption button row and no duplicate in-content app-name header or More button. The version remains in the native caption and status bar. The tray right-click menu is the single command hub; closing hides the window without stopping monitoring. Light mode uses Windows visual styles. Dark mode retains native HWND input/accessibility and paints dark surfaces using public Win32 APIs; no private dark-mode ordinals are loaded. Windows high contrast takes priority over app appearance.
 
@@ -19,6 +19,8 @@ Cancel, Escape, or the custom-hours dialog's close button leaves the existing se
 The read-only activity list has named **Agent or source**, **Signal** and **Status** columns. It displays every current source using native vertical scrolling, without selectable rows, a selection-box border or a details pane. Clicking does not select/highlight a row, and Tab skips the list. Use its mouse wheel or scrollbar to see additional rows. There are no custom page arrows or five-row limit. Column widths track the window size without horizontal scrolling, and unchanged refreshes preserve scroll position. Long names use native ellipsis/label tips rather than overlapping adjacent columns.
 
 The source count is the number of agent/custom activity rows, not a total task count. One Codex source can contain multiple tasks. The built-in manual session appears only in its separate native group, so it is not duplicated or counted as an agent. Custom external requests remain visible even when their source key is `manual`. An empty-state message explains when manual override alone is keeping the PC awake. The Stop button remains in place but is disabled when manual override is off. Activity/restart grace is labeled as grace, not running tasks or predicted completion times.
+
+A Codex work hook takes precedence over the same session in the desktop scanner. Independent workers and tasks are still counted. For ChatGPT, **Background** indicates a previously recognized chat is still working in the sidebar. **Safety hold** shows a fixed countdown when visibility is lost, not a live task or an estimate of how long generation will take.
 
 CPU/I/O fallback evidence shows **Process activity**, not a verified task count. While such activity continues it is not labeled as release grace. **Releasing in…** is the remaining quiet-period or restart grace, never an estimate of how long a model will work. Fresh activity exits grace and restores the activity label. Claude workers have separate rows and are reconciled against its current in-flight background summary; merely creating a to-do does not produce a running row.
 

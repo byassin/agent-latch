@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <string>
+#include <vector>
 
 namespace agent_latch {
 
@@ -26,6 +27,8 @@ enum class LatchKind {
     RestartGrace,
 };
 
+enum class ChatSignal { None, Background, Hidden };
+
 struct Latch {
     std::wstring id;
     Provider provider{Provider::External};
@@ -39,6 +42,10 @@ struct Latch {
     bool in_grace_period{false};
     // In-memory hook correlation only. Never rendered or included in reports.
     std::wstring turn_id;
+    // In-memory detector correlation only. A blank entry is a lifecycle
+    // record without a usable ID. No entries means anonymous UI/CLI evidence.
+    std::vector<std::wstring> codex_session_ids;
+    ChatSignal chat_signal{ChatSignal::None};
 };
 
 const wchar_t* ProviderName(Provider provider);

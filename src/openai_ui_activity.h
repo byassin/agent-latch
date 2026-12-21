@@ -30,6 +30,8 @@ struct OpenAIComposerObservation {
     bool is_enabled{false};
     bool is_offscreen{false};
     OpenAISurface editor_surface{OpenAISurface::Unknown};
+    bool shared_editor_label{false};
+    bool selected_project_working{false};
 };
 
 struct OpenAIActivitySnapshot {
@@ -43,9 +45,17 @@ struct OpenAIActivitySnapshot {
 struct OpenAIComposerSet {
     OpenAIActivitySnapshot codex;
     OpenAIActivitySnapshot chatgpt;
+    // A brief positive observation may fall between two monitor ticks.
+    // Keep its original time separate from the current live control state.
+    ULONGLONG recent_chatgpt_response_at{0};
+    unsigned int background_chatgpt_responses{0};
+    bool background_chatgpt_completed{false};
 
     void Add(const OpenAIActivitySnapshot& candidate);
+    bool HasRecentChatGPTResponse(ULONGLONG now) const;
 };
+
+bool RunOpenAIBurstTests();
 
 struct OpenAIMergedActivity {
     unsigned int active_instances{0};
@@ -86,7 +96,7 @@ public:
     OpenAIUnifiedActivityProbe(const OpenAIUnifiedActivityProbe&) = delete;
     OpenAIUnifiedActivityProbe& operator=(const OpenAIUnifiedActivityProbe&) = delete;
 
-    void SetTargets(std::vector<DWORD> process_ids);
+    void SetTargets(std::vector<DWORD> process_ids, bool track_chat = true);
     OpenAIComposerSet Snapshot() const;
 
 private:

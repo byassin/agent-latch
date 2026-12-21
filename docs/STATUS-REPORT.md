@@ -1,6 +1,6 @@
 # Local status reports
 
-AgentLatch 0.7.1 adds a `chatgpt` provider and current-run hook activity to schema 1. Match providers by key, not position. Readers should accept additional fields and tolerate missing fields in older reports.
+AgentLatch 0.7.2 adds background tracking fields to schema 1. Match providers by key, not position. Readers should tolerate extra fields and missing fields in older reports.
 
 Settings has **Save status report…**, using a native Save dialog. Choose a `.json` filename in an existing writable folder. The GUI asks before replacing an existing file. A sibling temporary file and final rename prevent a failed write from truncating the previous report. Cancel does nothing; no file is uploaded or opened automatically.
 
@@ -23,6 +23,8 @@ The folder must exist. Use an ordinary absolute filesystem path ending in `.json
 - `providers`: fixed provider keys, configured mode and aggregate source/instance/grace counts. Codex and Claude additionally expose `hook_expected` (managed integration expected) and `hook_seen` (historical signal, reset when the managed command changes). Neither proves current end-to-end delivery. `hook_activity_this_run` means a work hook contributed activity in Tasks mode since this monitor started. It is not a trust decision or a statement that work is still active.
 - For `codex`, `chatgpt`, `claude`, `cursor`, `opencode` and `gemini`, `release_delay_seconds` is the effective delay after detected activity, `hook_delay_seconds` is the settling delay after the last lifecycle hook ends, and `delay_overridden` is true only for an explicit per-agent choice. These describe policy even when tracking is off or a provider has no managed hook. `manual` and `external` do not have these fields.
 - Codex and ChatGPT independently report `composer_state`: `disabled` (not in Tasks), `unavailable` (no fresh recognized indicator), `idle`, or `responding`. This describes only the recognized app control, not background tasks or whether a hook is trusted. No button name or document title is exported.
+- ChatGPT also reports `background_state`: `working` for a matched sidebar reply, `safety_hold` for temporary protection after losing visibility, or `none`. `hidden_hold_seconds` is the policy limit, never a completion estimate. An unavailable composer can coexist with active background work. A safety hold counts as grace, not observed work.
+- Codex counts use the same deduplicated view as Overview. A hook and a matching desktop task count once. An independently identified task is still counted. Hook and file leases remain separate internally.
 - Provider totals group all matching leases; the separate `manual` object describes only the built-in override, not custom external leases tagged with the manual source key.
 - `limitations`: explicit reminder that this is a snapshot, not effective Windows policy or overnight qualification.
 

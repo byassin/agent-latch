@@ -618,11 +618,19 @@ bool RunDashboardContractTests(const std::wstring& output_directory) {
                 for (auto& latch : state.latches) { latch.label = L"A long agent label that must not overlap another column or control"; }
                 CHECK(ExportDashboardScreenshots(state, JoinPath(root, L"overflow"), dpi));
                 state.latches.resize(4);
+                auto trusted = std::make_shared<IntegrationChecks>(*state.health);
+                (*trusted)[0].status = L"Trusted";
+                state.health = trusted;
+                state.signals[0].last_hook = L"08:24:28";
+                state.signals[0].hook_activity = true;
+                state.signals[5].last_detection = L"Background 08:24:29";
+                state.settings.SetProviderDelay(Provider::ChatGPT, 0);
                 state.latches[0].label = L"Codex task"; state.latches[0].provider = Provider::Codex;
-                state.latches[0].kind = LatchKind::Detector; state.latches[0].instance_count = 2;
+                state.latches[0].kind = LatchKind::Hook; state.latches[0].instance_count = 1;
                 state.latches[1].label = L"Claude Code · general-purpose";
                 state.latches[2].label = L"ChatGPT response"; state.latches[2].provider = Provider::ChatGPT;
                 state.latches[2].kind = LatchKind::Detector;
+                state.latches[2].chat_signal = ChatSignal::Background;
                 state.latches[3].label = L"Cursor · release grace"; state.latches[3].provider = Provider::Cursor;
                 state.latches[3].in_grace_period = true; state.latches[3].expires_at = state.now + 120000;
                 CHECK(ExportDashboardScreenshots(state, JoinPath(root, L"busy"), dpi));

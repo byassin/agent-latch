@@ -358,6 +358,12 @@ DWORD Settings::EffectiveDelay(Provider provider) const {
     return seconds == kInheritDelay ? activity_grace_seconds : seconds;
 }
 
+DWORD Settings::HiddenChatDelay() const {
+    const auto explicit_delay = ProviderDelayOverride(Provider::ChatGPT);
+    return explicit_delay != kInheritDelay ? explicit_delay :
+        (activity_grace_seconds < 600 ? 600 : activity_grace_seconds);
+}
+
 DWORD Settings::HookDelay(Provider provider) const {
     const DWORD seconds = ProviderDelayOverride(provider);
     return seconds == kInheritDelay ? kDefaultHookDelay : seconds;
