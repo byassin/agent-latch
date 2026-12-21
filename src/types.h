@@ -25,6 +25,8 @@ enum class LatchKind {
     Detector,
     External,
     RestartGrace,
+    // Internal only. Not a provider, a CLI lease or an accepted IPC kind.
+    OpenAIBackground,
 };
 
 enum class ChatSignal { None, Background, Hidden };

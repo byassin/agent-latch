@@ -50,6 +50,9 @@ struct OpenAIComposerSet {
     ULONGLONG recent_chatgpt_response_at{0};
     unsigned int background_chatgpt_responses{0};
     bool background_chatgpt_completed{false};
+    // Only an expiry, never attributed to either provider. Repeated polls
+    // of an old sample must not extend the fallback.
+    ULONGLONG unclassified_openai_until{0};
 
     void Add(const OpenAIActivitySnapshot& candidate);
     bool HasRecentChatGPTResponse(ULONGLONG now) const;
@@ -96,7 +99,7 @@ public:
     OpenAIUnifiedActivityProbe(const OpenAIUnifiedActivityProbe&) = delete;
     OpenAIUnifiedActivityProbe& operator=(const OpenAIUnifiedActivityProbe&) = delete;
 
-    void SetTargets(std::vector<DWORD> process_ids, bool track_chat = true);
+    void SetTargets(std::vector<DWORD> process_ids, bool track_chat = true, bool track_codex = true);
     OpenAIComposerSet Snapshot() const;
 
 private:

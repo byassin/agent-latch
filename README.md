@@ -8,16 +8,16 @@
 
 AgentLatch is a lightweight, open-source Windows tray app that prevents idle sleep while AI agents work—or whenever you explicitly need your PC to stay awake. It understands concurrent agents, exposes every active reason, and lets normal Windows sleep behavior return after the final source, manual session, and safety grace finish.
 
-**New in 0.7.2:** Follow regular ChatGPT replies after switching tabs and count matching Codex hooks and task records only once. [Download the Windows installer](https://github.com/byassin/agent-latch/releases/latest) · [What changed](CHANGELOG.md)
+**New in 0.7.3:** AgentLatch can now protect background replies you switch away from before they start, when the sidebar reports work. [Download the Windows installer](https://github.com/byassin/agent-latch/releases/latest) · [What changed](CHANGELOG.md)
 
-**Background** means a known ChatGPT conversation is still reporting work. **Safety hold** means the app stopped exposing that reply, so AgentLatch is protecting it temporarily. [What the checks cover](docs/REVIEW.md).
+**Background** means a known ChatGPT conversation is still reporting work. **Safety hold** means the app stopped exposing that reply, so AgentLatch is protecting it temporarily. **Unclassified** means the OpenAI app reports work but does not say which provider is responsible. [What the checks cover](docs/REVIEW.md).
 
 Existing tracking modes and the global delay carry over. New per-agent delays start on **Default**.
 
 <p align="center">
   <img src="assets/dashboard.png" width="620" alt="AgentLatch Overview with activity-first layout and compact manual override">
 </p>
-<p align="center"><sub>AgentLatch 0.7.2 · Native controls rendered off-screen with illustrative data.</sub></p>
+<p align="center"><sub>AgentLatch 0.7.3 · Native controls rendered off-screen with illustrative data.</sub></p>
 
 ## A compact Windows utility
 
@@ -114,7 +114,7 @@ Setup installs AgentLatch for the current user without an administrator prompt, 
 
 Codex, Claude Code, Cursor, and Google Antigravity lifecycle integrations are installed automatically. Existing provider configuration is preserved, duplicate entries are avoided, and a timestamped backup is made before a changed JSON file is written. Claude Code hooks use its shell-free executable-and-arguments format, avoiding command-line quoting problems and returning AgentLatch's process status directly. The Windows uninstaller removes only AgentLatch's own integration entries.
 
-For regular ChatGPT in **Tasks only**, leave the sidebar expanded and let the reply start before switching tabs. AgentLatch follows the recognized conversation while the sidebar reports work. If it loses the signal, **Default** protects for at least 10 minutes from the last confirmation; choosing an explicit ChatGPT release delay uses that interval instead. A reply that starts entirely out of view can still be missed. Use **While open** or a manual override for unattended work with no reliable signal. [Verify both agents](docs/INTEGRATIONS.md#verify-both-sources).
+For regular ChatGPT in **Tasks only**, keep the sidebar expanded. You can switch away before a reply starts if AgentLatch has recognized that idle chat and the same row remains accessible. With **both ChatGPT and Codex in Tasks only**, repeated work in a ChatGPT project or a new Working transition in Recents can also protect the PC under **OpenAI · background activity** for up to 10 minutes when neither provider already covers it. This is not a confirmed ChatGPT task. A collapsed sidebar or an app that exposes no activity can still hide replies. Use **While open** or a manual override for unattended work with no reliable signal. [Verify both agents](docs/INTEGRATIONS.md#verify-both-sources).
 
 Windows may display a SmartScreen warning until project releases are Authenticode-signed.
 
@@ -200,7 +200,7 @@ The x64 build script runs the executable's self-test before reporting success. C
 Build the setup executable after compiling AgentLatch:
 
 ```powershell
-.\scripts\build-installer.ps1 -Executable .\build-x64\Release\AgentLatch.exe -Version 0.7.2
+.\scripts\build-installer.ps1 -Executable .\build-x64\Release\AgentLatch.exe -Version 0.7.3
 ```
 
 ## Design principles

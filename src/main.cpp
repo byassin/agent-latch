@@ -456,6 +456,51 @@ bool RunDetectorGraceContractTests() {
     return std::wstring(ProviderTrackingStatus(Provider::Codex, DetectionMode::Tasks, registry.Snapshot())).empty();
 }
 
+bool RunOpenAIBackgroundContractTests() {
+    LatchRegistry registry;
+    const auto fallback = LatchKind::OpenAIBackground;
+    registry.ReconcileOpenAIBackground(false, 5000, 1000);
+    if (registry.IsActive()) { return false; }
+    registry.ReconcileOpenAIBackground(true, 5000, 1000);
+    registry.ReconcileOpenAIBackground(true, 5000, 2000);
+    auto rows = registry.ActivitySnapshot();
+    if (rows.size() != 1 || rows.front().kind != fallback || rows.front().expires_at != 5000 ||
+        rows.front().in_grace_period || registry.HasKind(LatchKind::External) ||
+        LatchSecondaryText(rows.front(), 2000) != L"Working") { return false; }
+    for (const auto provider : {Provider::ChatGPT, Provider::Codex}) {
+        if (registry.HasAutomaticWork(provider) ||
+            !std::wstring_view(ProviderTrackingStatus(provider, DetectionMode::Tasks, rows)).empty()) { return false; }
+    }
+
+    // One count at each handoff, even on the hook path between detector
+    // samples. Existing provider grace also covers the unknown activity.
+    registry.Upsert(L"codex:s", Provider::Codex, LatchKind::Hook, L"Codex", L"", 2100, 900);
+    registry.ReconcileOpenAIBackground(true, 5000, 2100);
+    if (registry.ActiveInstanceCount() != 1 || registry.HasKind(fallback)) { return false; }
+    registry.Expire(3000);
+    registry.ReconcileOpenAIBackground(true, 5000, 3000);
+    if (registry.ActiveInstanceCount() != 1 || !registry.HasKind(fallback)) { return false; }
+    registry.Upsert(L"detector:chatgpt", Provider::ChatGPT, LatchKind::Detector, L"ChatGPT", L"", 3100, 900, 1, true);
+    registry.ReconcileOpenAIBackground(true, 5000, 3100);
+    if (registry.ActiveInstanceCount() != 1 || registry.HasKind(fallback)) { return false; }
+    registry.Expire(4000);
+    registry.ReconcileOpenAIBackground(true, 5000, 4000);
+    if (!registry.HasKind(fallback) || registry.Expire(4999) || !registry.Expire(5000)) { return false; }
+    registry.ReconcileOpenAIBackground(true, 5000, 5000);
+    if (registry.IsActive()) { return false; }
+
+    // An external request is neither a trusted agent signal nor a reason
+    // to suppress the fallback. Changing modes clears only our own latch.
+    registry.Upsert(L"external:openai", Provider::Codex, LatchKind::External, L"Build", L"", 6000, 30000);
+    registry.ReconcileOpenAIBackground(true, 10000, 6000);
+    if (registry.ActiveInstanceCount() != 2) { return false; }
+    registry.ReconcileOpenAIBackground(false, 10000, 7000);
+    if (registry.ActiveInstanceCount() != 1 || registry.HasKind(fallback)) { return false; }
+    registry.ReconcileOpenAIBackground(true, 12000, 8000);
+    registry.ReconcileOpenAIBackground(true, 0, 8100);
+    return registry.Size() == 1 && registry.Find(L"external:openai") != nullptr;
+}
+
 int RunSelfTests(const std::wstring& snapshot_directory) {
     const CommandLine quoted_label{{L"--acquire", L"--id", L"safe", L"--label", L"--quit"}};
     const CommandLine mixed{{L"--keep-awake", L"--indefinite", L"--quit"}};
@@ -655,7 +700,7 @@ int RunSelfTests(const std::wstring& snapshot_directory) {
     if (!RunOpenAIUiActivityContractTests() || !RunOpenAIBurstTests()) {
         return 57;
     }
-    if (!RunDetectorGraceContractTests()) {
+    if (!RunDetectorGraceContractTests() || !RunOpenAIBackgroundContractTests()) {
         return 60;
     }
 

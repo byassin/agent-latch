@@ -1,5 +1,9 @@
 # Source review and improvements
 
+## 2026-12-20 · 0.7.3: background starts
+
+Read-only Windows checks observed a regular chat change from idle to responding, a return to Codex, a separate busy ChatGPT project and replacement of sidebar accessibility IDs. The project signal was distinct from the chat under test. These observations do not prove uninterrupted end-to-end tracking of that chat. Tests simulate delayed hidden starts, a busy project discovered after launch, unrelated idle controls, handoffs, idle completion, row replacement and fixed expiry. A chat without accessible controls or a supported status transition remains undetectable in Tasks only.
+
 ## 2026-12-20 · 0.7.2
 
 Live checks on the previous build saw a regular ChatGPT reply and Codex latches together, and confirmed that visible response controls could disappear or change during a switch. Codex also reported the same task through lifecycle hooks and the session scanner. The 0.7.2 probe classified a selected working Codex project correctly in repeated live samples even with a shared ChatGPT editor label. End-to-end tracking of every hidden conversation remains unverified. Regression tests cover exact matches, distinct sessions, parent/child aliases, disappearance, grace and completion. A sidebar identity is local to an exposed control, not a durable conversation identifier. The sidebar can be missing or rebuilt, and an entirely unobserved reply cannot be guaranteed. [Verify both agents](INTEGRATIONS.md#verify-both-sources).

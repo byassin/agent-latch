@@ -1,4 +1,5 @@
 #include "status_report.h"
+#include "latch_registry.h"
 #include "win_util.h"
 #include <cstdio>
 #include <fstream>
@@ -27,6 +28,19 @@ bool RunStatusReportSelfTests(const std::wstring& output_directory) {
     private_latch.id = L"SECRET_SESSION_ID"; private_latch.label = L"SECRET_PROMPT"; private_latch.detail = L"SECRET_PATH";
     report.dashboard.latches.push_back(private_latch);
     auto json = BuildStatusReport(report);
+    CHECK_REPORT(json.find("\"unclassified_openai_active\": false") != std::string::npos);
+    LatchRegistry fallback;
+    fallback.ReconcileOpenAIBackground(true, 5000, 1000);
+    StatusReportState neutral;
+    neutral.dashboard.active = fallback.IsActive();
+    neutral.dashboard.latches = fallback.ActivitySnapshot();
+    const auto neutral_json = BuildStatusReport(neutral);
+    CHECK_REPORT(neutral_json.find("\"unclassified_openai_active\": true") != std::string::npos);
+    CHECK_REPORT(neutral_json.find("\"protection_requested\": true") != std::string::npos);
+    CHECK_REPORT(neutral_json.find("\"sources\": 1") == std::string::npos);
+    CHECK_REPORT(neutral_json.find("\"instances\": 1") == std::string::npos);
+    CHECK_REPORT(neutral_json.find("\"hook_activity_this_run\": true") == std::string::npos);
+    CHECK_REPORT(neutral_json.find("detector:openai") == std::string::npos);
     CHECK_REPORT(json.find("\"composer_state\": \"unavailable\"") != std::string::npos);
     report.composer = {OpenAIResponseState::Responding, OpenAISurface::Unified, 999};
     CHECK_REPORT(BuildStatusReport(report).find("\"composer_state\": \"responding\"") != std::string::npos);

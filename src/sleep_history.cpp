@@ -86,7 +86,7 @@ std::wstring KnownProviders(std::string_view names) {
         const auto next = names.find(',');
         const auto name = names.substr(0, next);
         if (name == "Codex" || name == "ChatGPT" || name == "Claude" || name == "OpenCode" || name == "Cursor" ||
-            name == "Antigravity" || name == "Manual" || name == "External") {
+            name == "Antigravity" || name == "Manual" || name == "External" || name == "OpenAI") {
             if (!result.empty()) { result += L", "; }
             for (const char ch : name) { result += static_cast<wchar_t>(ch); }
         }
@@ -388,7 +388,7 @@ bool RunSleepHistoryTests() {
     if (!ParseLog(
         "2026-10-29T03:15:19.999Z\tapp_started\tpid=old\r\n"
         "2026-10-29T03:15:20.000Z\tapp_started\tpid=hidden\r\n"
-        "2026-10-30T03:15:16.000Z\tlatch_state\tactive=1 providers=Codex,hidden,Claude,ChatGPT\r\n"
+        "2026-10-30T03:15:16.000Z\tlatch_state\tactive=1 providers=Codex,hidden,Claude,ChatGPT,OpenAI\r\n"
         "2026-10-30T03:15:16.000Z\tpower_request_state\tactive=1 system=1 system_error=0\r\n"
         "2026-10-30T03:15:17.000Z\tmanual_session_ended\treason=timer_expired\r\n"
         "2026-10-30T03:15:18.000Z\tpower_request_state\tactive=0 system=0 system_error=0\r\n"
@@ -401,7 +401,7 @@ bool RunSleepHistoryTests() {
         report.rows[0].detail.find(L"No prior") == std::wstring::npos ||
         report.rows[1].detail.find(L"off at") == std::wstring::npos ||
         report.rows[4].detail.find(L"on at") == std::wstring::npos ||
-        report.rows[4].detail.find(L"Codex, Claude, ChatGPT") == std::wstring::npos) { return false; }
+        report.rows[4].detail.find(L"Codex, Claude, ChatGPT, OpenAI") == std::wstring::npos) { return false; }
     for (const auto& row : report.rows) {
         if (row.time.size() != 8 || row.detail.find(L"hidden") != std::wstring::npos) { return false; }
     }

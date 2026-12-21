@@ -174,17 +174,44 @@ bool ReadComposerObservation(
     return true;
 }
 
-// Follow a *previously identified* chat, never an arbitrary "Working" row:
-// Codex also uses the sidebar. Runtime IDs are process-local UIA metadata, not
-// titles or conversation IDs. Reordering is fine; losing a row is not proof
-// of completion and a remounted row cannot inherit a previous binding.
+// Never identify a conversation by its name or by "Working" alone. These are
+// transient UI Automation IDs, scoped to one window and target generation.
 using RowId = std::vector<int>;
+enum class ThreadGroup { Unknown, Recents, ChatProject, CodeProject };
 struct ThreadRow {
     RowId id;
     bool selected;
     bool working;
-    bool project{false};
+    ThreadGroup group{ThreadGroup::Unknown};
 };
+
+ThreadGroup GroupMarker(const std::wstring& classes, unsigned int depth) {
+    if ((depth == 1 && HasClassToken(classes, L"cursor-grab")) ||
+        HasClassToken(classes, L"group/cwd")) { return ThreadGroup::CodeProject; }
+    if (classes.find(L"data-[chatgpt-project-conversation-drop-target=hovered]:") != std::wstring::npos) {
+        return ThreadGroup::ChatProject;
+    }
+    if (depth == 4 && classes.find(L"nav-section-chevron") != std::wstring::npos) {
+        return ThreadGroup::Recents;
+    }
+    return ThreadGroup::Unknown;
+}
+
+ThreadGroup ReadThreadGroup(IUIAutomationElement* button, IUIAutomationTreeWalker* walker) {
+    IUIAutomationElement* current = button;
+    current->AddRef();
+    ThreadGroup group = ThreadGroup::Unknown;
+    for (unsigned int depth = 1; depth <= 5 && group == ThreadGroup::Unknown; ++depth) {
+        IUIAutomationElement* parent = nullptr;
+        const HRESULT result = walker->GetParentElement(current, &parent);
+        current->Release();
+        if (FAILED(result) || !parent) { return ThreadGroup::Unknown; }
+        current = parent;
+        group = GroupMarker(ReadElementClassName(current), depth);
+    }
+    current->Release();
+    return group;
+}
 
 RowId RuntimeId(IUIAutomationElement* element) {
     SAFEARRAY* array = nullptr;
@@ -219,59 +246,95 @@ void ReadThreadRow(IUIAutomationElement* button, const std::wstring& classes,
     if (FAILED(button->FindFirst(TreeScope_Children, status_condition, &indicator))) { return; }
     const bool working = indicator && EqualsInsensitive(ReadElementName(indicator), L"Working");
     if (indicator) { indicator->Release(); }
-    bool project = false;
-    IUIAutomationElement* parent = nullptr;
-    if (selected && SUCCEEDED(walker->GetParentElement(button, &parent)) && parent) {
-        project = HasClassToken(ReadElementClassName(parent), L"cursor-grab");
-        parent->Release();
-    }
-    rows.push_back({std::move(id), selected, working, project});
+    // Only active or selected rows need the extra ancestry queries.
+    const auto group = selected || working ? ReadThreadGroup(button, walker) : ThreadGroup::Unknown;
+    rows.push_back({std::move(id), selected, working, group});
 }
 
 struct ChatRows {
+    static constexpr ULONGLONG kMaxHiddenMs = 60 * 60 * 1000;
+    static constexpr ULONGLONG kMaxUnclassifiedMs = 10 * 60 * 1000;
     struct Entry {
-        ULONGLONG last_visible;
-        unsigned int idle_scans;
+        ThreadGroup group;
+        ULONGLONG confirmed_at{0};
+        bool working{false};
+        unsigned int idle_scans{0};
     };
     std::map<RowId, Entry> tracked;
-    RowId idle_candidate;
-    ULONGLONG idle_at{0};
+    ULONGLONG last_scan{0};
+    ULONGLONG fallback_since{0};
+    unsigned int quiet_scans{0};
 
     void Update(const std::vector<ThreadRow>& rows, bool visible_chat, bool idle_chat, ULONGLONG now,
                 OpenAIComposerSet& sample) {
-        if (!idle_candidate.empty() && now >= idle_at && now - idle_at <= kOpenAIActivityMaximumAgeMilliseconds) {
-            for (const auto& row : rows) {
-                if (!row.selected && row.working && row.id == idle_candidate) { tracked[row.id] = {now, 0}; }
-            }
+        if (now < last_scan || now - last_scan > kOpenAIActivityMaximumAgeMilliseconds) {
+            tracked.clear();
         }
-        idle_candidate.clear();
-        const auto selected = std::count_if(rows.begin(), rows.end(), [](const auto& row){return row.selected;});
-        if (selected == 1) {
-            for (const auto& row : rows) {
-                if (visible_chat && row.selected && row.working) { tracked[row.id] = {now, 0}; }
-                if (idle_chat && row.selected && !row.project && !row.working) {
-                    idle_candidate = row.id;
-                    idle_at = now;
+        last_scan = now;
+        const auto selected = std::count_if(rows.begin(), rows.end(), [](const auto& row){ return row.selected; });
+        std::map<RowId, Entry> next;
+        bool ambiguous = false;
+        bool repeated = false;
+        for (const auto& row : rows) {
+            if (row.group == ThreadGroup::CodeProject) { continue; }
+            const auto old = tracked.find(row.id);
+            // Idle, unselected rows skip ancestry checks for performance.
+            const bool match = old != tracked.end() &&
+                ((!row.working && !row.selected) || row.group == old->second.group ||
+                 (old->second.group == ThreadGroup::Unknown && !old->second.confirmed_at));
+            Entry entry = match ? old->second : Entry{row.group};
+            if (row.selected || row.working) { entry.group = row.group; }
+            if (row.selected) {
+                // A single identified composer can bind even an idle row.
+                // Selection alone, or a different pane, cannot do so.
+                if (selected != 1 || (!visible_chat && !idle_chat)) { continue; }
+                if (visible_chat || (!row.working && row.group != ThreadGroup::Unknown)) {
+                    entry.confirmed_at = now;
                 }
             }
-        }
-        for (auto it = tracked.begin(); it != tracked.end();) {
-            const auto found = std::find_if(rows.begin(), rows.end(), [&](const auto& row) {
-                return row.id == it->first;
-            });
-            auto& entry = it->second;
-            if (found == rows.end() || now < entry.last_visible || now - entry.last_visible >= 3600000) {
-                it = tracked.erase(it);
-            } else if (!found->working && ++entry.idle_scans >= 2) {
-                sample.background_chatgpt_completed = true;
-                it = tracked.erase(it);
+            if (!row.working) {
+                if (entry.working && ++entry.idle_scans >= 2) {
+                    if (entry.confirmed_at) { sample.background_chatgpt_completed = true; }
+                    entry.working = false;
+                }
+                next.emplace(row.id, entry);
+                continue;
+            }
+            // Once a chat identity ages out, a *new* transition can still
+            // qualify for the neutral fallback. Never extend a stuck dot.
+            if (!entry.working && entry.confirmed_at && now - entry.confirmed_at >= kMaxHiddenMs) {
+                entry.confirmed_at = 0;
+            }
+            if (entry.confirmed_at) {
+                if (!row.selected && now - entry.confirmed_at < kMaxHiddenMs) {
+                    ++sample.background_chatgpt_responses;
+                    sample.recent_chatgpt_response_at = now;
+                }
             } else {
-                if (found->working) {
-                    entry.idle_scans = 0;
-                    if (!found->selected) { ++sample.background_chatgpt_responses; }
-                }
-                ++it;
+                // Chat-project containers can be rediscovered on a cold
+                // start. Generic Recents require a witnessed idle -> busy
+                // transition. Neither is proof of the provider by itself.
+                if (row.selected || (row.group != ThreadGroup::ChatProject &&
+                    !(row.group == ThreadGroup::Recents && match))) { continue; }
+                ambiguous = true;
+                repeated = repeated || (entry.working && !entry.idle_scans);
             }
+            entry.working = true;
+            entry.idle_scans = 0;
+            next.emplace(row.id, entry);
+        }
+        tracked = std::move(next);
+        // This limit belongs to the window, not a transient ID. Rebuilding
+        // the sidebar or replacing a row cannot buy another ten minutes.
+        if (ambiguous) {
+            quiet_scans = 0;
+            if (!fallback_since) { fallback_since = now; }
+            if (repeated && now >= fallback_since && now - fallback_since < kMaxUnclassifiedMs) {
+                sample.unclassified_openai_until = std::max(sample.unclassified_openai_until,
+                    std::min(now + kOpenAIActivityMaximumAgeMilliseconds, fallback_since + kMaxUnclassifiedMs));
+            }
+        } else if (fallback_since && !rows.empty() && ++quiet_scans >= 2) {
+            fallback_since = 0;
         }
     }
 };
@@ -357,7 +420,104 @@ bool OpenAIComposerSet::HasRecentChatGPTResponse(ULONGLONG now) const {
            now - recent_chatgpt_response_at <= kOpenAIActivityMaximumAgeMilliseconds;
 }
 
+static bool RunHiddenStartTests() {
+    using enum ThreadGroup;
+    if (GroupMarker(L"cursor-grab active:cursor-grabbing", 1) != CodeProject ||
+        GroupMarker(L"group/cwd", 5) != CodeProject ||
+        GroupMarker(L"data-[chatgpt-project-conversation-drop-target=hovered]:rounded-md", 4) != ChatProject ||
+        GroupMarker(L"group/nav-section-chevron", 4) != Recents ||
+        GroupMarker(L"touch-pan-y", 1) != Unknown) { return false; }
+
+    const ThreadRow ready{{1}, true, false, Recents};
+    const ThreadRow idle{{1}, false, false};
+    const ThreadRow busy{{1}, false, true, Recents};
+    const ThreadRow code{{2}, true, true, CodeProject};
+    const ThreadRow second{{3}, false, true, Recents};
+    ChatRows state;
+    auto scan = [&](ULONGLONG now, const std::vector<ThreadRow>& rows, bool idle_chat = false) {
+        OpenAIComposerSet sample;
+        state.Update(rows, false, idle_chat, now, sample);
+        return sample;
+    };
+    // Start completely off-view after a known idle chat. Neither the Codex
+    // selection nor a stale Working dot that was already there can arm it.
+    scan(1000, {ready, second}, true);
+    for (ULONGLONG t = 3000; t <= 31000; t += 2000) {
+        auto s = scan(t, {code, idle, second});
+        if (s.background_chatgpt_responses || s.unclassified_openai_until) { return false; }
+    }
+    auto active = scan(33000, {busy, code, second});
+    if (active.background_chatgpt_responses != 1 || active.unclassified_openai_until ||
+        active.recent_chatgpt_response_at != 33000) { return false; }
+    if (scan(35000, {code, idle}).background_chatgpt_completed ||
+        !scan(37000, {idle, code}).background_chatgpt_completed ||
+        scan(39000, {code, busy}).background_chatgpt_responses != 1) { return false; }
+    scan(41000, {code}); // row lost: reusing an ID cannot revive protection
+    if (scan(43000, {busy, code}).background_chatgpt_responses ||
+        scan(45000, {busy, code}).unclassified_openai_until) { return false; }
+
+    // Age out a real binding without losing the row. A continuously
+    // busy dot stops counting, but a later reply still gets protection.
+    state = {};
+    scan(1000, {ready}, true);
+    for (ULONGLONG t = 3000; t < 3601000; t += 2000) {
+        if (!scan(t, {busy}).background_chatgpt_responses) { return false; }
+    }
+    const auto aged = scan(3601000, {busy});
+    if (aged.background_chatgpt_responses || aged.unclassified_openai_until ||
+        scan(3603000, {busy}).unclassified_openai_until) { return false; }
+    scan(3605000, {idle});
+    scan(3607000, {idle});
+    scan(3609000, {busy});
+    const auto renewed = scan(3611000, {busy});
+    if (renewed.background_chatgpt_responses || !renewed.unclassified_openai_until) { return false; }
+
+    // No prior composer: only a transition on an exposed, unselected row,
+    // repeated on a second fresh scan, can activate the neutral fallback.
+    state = {};
+    const ThreadRow other_idle{{3}, false, false};
+    scan(1000, {idle, code, other_idle});
+    if (scan(3000, {code, second, busy}).unclassified_openai_until) { return false; }
+    const auto both = scan(5000, {busy, code, second});
+    if (both.background_chatgpt_responses || both.background_chatgpt_completed ||
+        both.unclassified_openai_until != 9000) { return false; }
+    for (ULONGLONG t = 7000; t < 603000; t += 2000) {
+        const auto until = scan(t, {busy, code}).unclassified_openai_until;
+        if (until <= t || until > 603000) { return false; }
+    }
+    if (scan(603000, {busy, code}).unclassified_openai_until ||
+        scan(605000, {busy, code}).unclassified_openai_until) { return false; }
+    scan(607000, {idle, code});
+    scan(609000, {idle, code});
+    scan(611000, {busy, code});
+    if (!scan(613000, {busy, code}).unclassified_openai_until ||
+        scan(615000, {idle, code}).unclassified_openai_until) { return false; }
+
+    // A chat-project can start out of view, without prior idle. Multiple
+    // unrelated replacements cannot turn a transient signal into a lease.
+    state = {};
+    const ThreadRow project{{4}, false, true, ChatProject};
+    const ThreadRow remount{{5}, false, true, ChatProject};
+    if (scan(1000, {project, code}).unclassified_openai_until ||
+        scan(3000, {code, project}).unclassified_openai_until != 7000 ||
+        scan(5000, {remount, code}).unclassified_openai_until ||
+        scan(7000, {remount, code}).unclassified_openai_until != 11000 ||
+        scan(599000, {project}).unclassified_openai_until ||
+        scan(601000, {project}).unclassified_openai_until) { return false; }
+    for (const auto& invalid : {ThreadRow{{1}, false, true, Unknown},
+                                ThreadRow{{1}, false, true, CodeProject},
+                                ThreadRow{{1}, true, true, ChatProject}}) {
+        state = {};
+        scan(1000, {ready}, true);
+        scan(3000, {invalid});
+        auto s = scan(5000, {invalid});
+        if (s.background_chatgpt_responses || s.unclassified_openai_until) { return false; }
+    }
+    return true;
+}
+
 bool RunOpenAIBurstTests() {
+    if (!RunHiddenStartTests()) { return false; }
     OpenAIComposerClassifier classifier;
     OpenAIComposerObservation stop{L"Stop", L"size-token-button-composer bg-neutral-solid text-neutral-solid",
         L"Other", true, false, OpenAISurface::ChatGPT, true, true};
@@ -369,11 +529,11 @@ bool RunOpenAIBurstTests() {
         !sample.HasRecentChatGPTResponse(4100) || sample.HasRecentChatGPTResponse(4101) ||
         sample.HasRecentChatGPTResponse(99)) { return false; }
     ChatRows state;
-    const ThreadRow active{{1, 2}, true, true};
+    const ThreadRow active{{1, 2}, true, true, ThreadGroup::Recents};
     const ThreadRow other{{1, 3}, false, true};
-    const ThreadRow hidden{{1, 2}, false, true};
+    const ThreadRow hidden{{1, 2}, false, true, ThreadGroup::Recents};
     const ThreadRow finished{{1, 2}, false, false};
-    const ThreadRow ready{{1, 2}, true, false};
+    const ThreadRow ready{{1, 2}, true, false, ThreadGroup::Recents};
     sample = {};
     state.Update({other, active}, false, false, 100, sample);
     if (!state.tracked.empty()) { return false; }
@@ -385,7 +545,7 @@ bool RunOpenAIBurstTests() {
     state.Update({finished, other}, false, false, 5000, sample);
     if (sample.background_chatgpt_completed || sample.background_chatgpt_responses) { return false; }
     state.Update({other, finished}, false, false, 7000, sample);
-    if (!sample.background_chatgpt_completed || !state.tracked.empty()) { return false; }
+    if (!sample.background_chatgpt_completed || sample.background_chatgpt_responses) { return false; }
     sample = {};
     state.Update({ready}, false, true, 9000, sample);
     state.Update({hidden}, false, false, 11000, sample);
@@ -399,7 +559,7 @@ bool RunOpenAIBurstTests() {
     if (sample.background_chatgpt_responses) { return false; }
     state.Update({active}, true, false, 25000, sample);
     state.Update({hidden}, false, false, 3625000, sample);
-    return !sample.background_chatgpt_responses && state.tracked.empty();
+    return !sample.background_chatgpt_responses && !sample.unclassified_openai_until;
 }
 
 static bool FreshResponse(
@@ -520,15 +680,16 @@ public:
         }
     }
 
-    void SetTargets(std::vector<DWORD> process_ids, bool track_chat) {
+    void SetTargets(std::vector<DWORD> process_ids, bool track_chat, bool track_codex) {
         process_ids = NormalizeOpenAITargets(std::move(process_ids));
         {
             std::lock_guard lock(mutex_);
-            if (process_ids == process_ids_ && track_chat == track_chat_) {
+            if (process_ids == process_ids_ && track_chat == track_chat_ && track_codex == track_codex_) {
                 return;
             }
             process_ids_ = std::move(process_ids);
             track_chat_ = track_chat;
+            track_codex_ = track_codex;
             snapshot_ = {};
             ++target_generation_;
         }
@@ -606,7 +767,7 @@ private:
             }
             buttons->Release();
             const bool project_working = std::any_of(rows.begin(), rows.end(), [](const auto& row) {
-                return row.selected && row.project && row.working;
+                return row.selected && row.group == ThreadGroup::CodeProject && row.working;
             });
             bool visible_chat = false;
             bool idle_chat = false;
@@ -732,6 +893,7 @@ private:
     std::condition_variable_any condition_;
     std::vector<DWORD> process_ids_;
     bool track_chat_{false};
+    bool track_codex_{false};
     OpenAIComposerSet snapshot_;
     ULONGLONG target_generation_{0};
     std::unordered_map<HWND, std::unordered_map<OpenAISurface, OpenAIComposerClassifier>> classifiers_;
@@ -743,8 +905,8 @@ OpenAIUnifiedActivityProbe::OpenAIUnifiedActivityProbe() : impl_(std::make_uniqu
 
 OpenAIUnifiedActivityProbe::~OpenAIUnifiedActivityProbe() = default;
 
-void OpenAIUnifiedActivityProbe::SetTargets(std::vector<DWORD> process_ids, bool track_chat) {
-    impl_->SetTargets(std::move(process_ids), track_chat);
+void OpenAIUnifiedActivityProbe::SetTargets(std::vector<DWORD> process_ids, bool track_chat, bool track_codex) {
+    impl_->SetTargets(std::move(process_ids), track_chat, track_codex);
 }
 
 OpenAIComposerSet OpenAIUnifiedActivityProbe::Snapshot() const {
