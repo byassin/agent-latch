@@ -557,6 +557,7 @@ void AgentDetector::ApplyProviderDelay(DetectionResult& result, ULONGLONG now, c
         last_activity_.erase(index);
         if (provider == Provider::ChatGPT) {
             last_chat_response_ = 0;
+            last_chat_background_ = false;
             result.chat_hidden = false;
         }
     }
@@ -568,6 +569,7 @@ void AgentDetector::ApplyComposerActivity(DetectionResult& result, const OpenAIC
     if (settings.ProviderMode(result.provider) != DetectionMode::Tasks || (chat && !result.running_instances)) {
         if (chat) {
             last_chat_response_ = 0;
+            last_chat_background_ = false;
             chat_disabled_at_ = now;
             last_activity_.erase(ProviderIndex(Provider::ChatGPT));
         }
@@ -589,13 +591,15 @@ void AgentDetector::ApplyComposerActivity(DetectionResult& result, const OpenAIC
         }
         if (activity.active_instances) {
             last_chat_response_ = observed;
+            last_chat_background_ = result.chat_background;
         } else if (fresh && (sample.background_chatgpt_completed ||
-                   (sample.chatgpt.surface == OpenAISurface::ChatGPT &&
+                   (!last_chat_background_ && sample.chatgpt.surface == OpenAISurface::ChatGPT &&
                     sample.chatgpt.state == OpenAIResponseState::Inactive))) {
             // Switch from a hidden hold to ordinary release delay on explicit
             // completion. Repeated idle observations never renew the deadline.
             if (last_chat_response_ && last_chat_response_ <= observed) {
                 last_chat_response_ = 0;
+                last_chat_background_ = false;
             }
         } else {
             // A reply may have started and left the visible pane entirely
@@ -631,7 +635,7 @@ std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, const Settings& 
             }
         }
     }
-    openai_probe_.SetTargets(std::move(packaged_openai_process_ids), track_chat_tasks);
+    openai_probe_.SetTargets(std::move(packaged_openai_process_ids), track_chat_tasks, track_codex_tasks);
 
     ULONGLONG codex_desktop_creation_time = 0;
     for (const ProcessEntry& process : processes) {
@@ -647,6 +651,8 @@ std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, const Settings& 
     const unsigned int active_codex_tasks =
         ScanCodexDesktopSessions(now, codex_desktop_creation_time);
     const auto composer_sample = openai_probe_.Snapshot();
+    unclassified_openai_until_ = track_chat_tasks && track_codex_tasks && packaged_openai_instances &&
+        composer_sample.chatgpt.observed_at <= GetTickCount64() ? composer_sample.unclassified_openai_until : 0;
 
     std::unordered_map<int, unsigned int> root_counts;
     // Only the packaged app counts as ChatGPT presence. Native Codex CLI
@@ -849,6 +855,9 @@ bool RunAgentDetectorSelfTests() {
         auto lost = scan(710000);
         if (!lost.chat_hidden || !lost.in_grace_period || lost.grace_remaining_milliseconds != 590000) { return false; }
         signals.background_chatgpt_responses = 0;
+        // A different idle chat is not the end of an identified hidden one.
+        signals.chatgpt = {OpenAIResponseState::Inactive, OpenAISurface::ChatGPT, 715000};
+        if (!scan(715000).chat_hidden) { return false; }
         signals.chatgpt.observed_at = 720000;
         signals.background_chatgpt_completed = true;
         auto ended = scan(720000);

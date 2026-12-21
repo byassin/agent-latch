@@ -56,6 +56,7 @@ struct DashboardState {
     bool keep_display_on{false};
     bool start_with_windows{false};
     bool manual_active{false};
+    bool openai_background_pending{false};
     ULONGLONG manual_deadline{0};
     ULONGLONG now{0};
     std::vector<Latch> latches;

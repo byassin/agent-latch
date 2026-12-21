@@ -1,6 +1,6 @@
 # Local status reports
 
-AgentLatch 0.7.2 adds background tracking fields to schema 1. Match providers by key, not position. Readers should tolerate extra fields and missing fields in older reports.
+AgentLatch 0.7.3 adds an unclassified OpenAI protection flag to schema 1. Match providers by key, not position. Readers should tolerate extra fields and missing fields in older reports.
 
 Settings has **Save status report…**, using a native Save dialog. Choose a `.json` filename in an existing writable folder. The GUI asks before replacing an existing file. A sibling temporary file and final rename prevent a failed write from truncating the previous report. Cancel does nothing; no file is uploaded or opened automatically.
 
@@ -16,6 +16,7 @@ The folder must exist. Use an ordinary absolute filesystem path ending in `.json
 
 - `schema_version`, `app_version`, `captured_utc_ms`: format/version and UTC capture time. The timestamp is milliseconds since 1601-01-01 UTC (Windows FILETIME epoch), not Unix milliseconds.
 - `protection_requested`: whether any current latch is present.
+- `unclassified_openai_active` (optional): one temporary OpenAI background fallback is providing protection. It is not counted in any provider row, including external. False does not rule out a busy sidebar row already covered by ChatGPT or Codex.
 - `idle_sleep_request_confirmed`: requested protection plus an available handle, set system request and no reported system error.
 - `power`: actual handle availability, system/display request flags and native error codes. A request may remain set if Windows failed to clear it; do not infer actual flags from the requested setting alone.
 - `preferences`: display behavior, sign-in startup, notifications and the global detector `release_delay_seconds` (180 by default).

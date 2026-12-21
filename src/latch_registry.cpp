@@ -117,6 +117,23 @@ bool LatchRegistry::HasAutomaticWork(Provider provider) const {
     });
 }
 
+void LatchRegistry::ReconcileOpenAIBackground(bool both_tasks, ULONGLONG until, ULONGLONG now) {
+    constexpr auto id = L"detector:openai";
+    // A shared, unidentified "Working" indicator could already be represented
+    // by either provider. Cover it once, only when no attributed reason remains.
+    // The original sample owns the deadline; unrelated ticks cannot extend it.
+    if (!both_tasks || until <= now || std::any_of(latches_.begin(), latches_.end(), [](const auto& entry) {
+            const auto& latch = entry.second;
+            return (latch.provider == Provider::Codex || latch.provider == Provider::ChatGPT) &&
+                (IsAutomaticWork(latch) || latch.kind == LatchKind::RestartGrace);
+        })) {
+        Remove(id);
+        return;
+    }
+    Upsert(id, Provider::External, LatchKind::OpenAIBackground, L"OpenAI · background activity",
+           L"Unclassified", now, until - now);
+}
+
 bool LatchRegistry::Expire(ULONGLONG now) {
     bool changed = false;
     for (auto iterator = latches_.begin(); iterator != latches_.end();) {

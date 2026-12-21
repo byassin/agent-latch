@@ -1,5 +1,6 @@
 #include "status_report.h"
 #include "version.h"
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <cwctype>
@@ -40,11 +41,15 @@ std::string BuildStatusReport(const StatusReportState& report) {
     const ULONGLONG remaining = state.manual_deadline > state.now ? state.manual_deadline - state.now : 0;
     const bool protected_now = state.active && report.request_available && report.system_request_set &&
         state.system_request_accepted && state.system_request_error == ERROR_SUCCESS;
+    const bool unclassified = std::any_of(state.latches.begin(), state.latches.end(), [](const Latch& latch) {
+        return latch.kind == LatchKind::OpenAIBackground;
+    });
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << "{\n  \"schema_version\": 1,\n  \"app_version\": " << JsonString(kAgentLatchVersion)
         << ",\n  \"captured_utc_ms\": " << report.captured_utc_ms
         << ",\n  \"protection_requested\": " << Boolean(state.active)
+        << ",\n  \"unclassified_openai_active\": " << Boolean(unclassified)
         << ",\n  \"idle_sleep_request_confirmed\": " << Boolean(protected_now)
         << ",\n  \"power\": {\"handle_available\": " << Boolean(report.request_available)
         << ", \"system_request_set\": " << Boolean(report.system_request_set)
@@ -67,6 +72,7 @@ std::string BuildStatusReport(const StatusReportState& report) {
         ChatSignal chat_signal = ChatSignal::None;
         ULONGLONG instances = 0;
         for (const auto& latch : state.latches) {
+            if (latch.kind == LatchKind::OpenAIBackground) { continue; }
             if (latch.provider == Provider::ChatGPT && latch.kind == LatchKind::Detector) {
                 chat_signal = latch.chat_signal;
             }

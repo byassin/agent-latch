@@ -122,6 +122,7 @@ std::wstring ProviderDetail(Provider provider, const DashboardState& state) {
 }
 
 const wchar_t* Signal(const Latch& latch) {
+    if (latch.kind == LatchKind::OpenAIBackground) { return L"Unclassified"; }
     if (latch.chat_signal == ChatSignal::Background) { return L"Background"; }
     if (latch.chat_signal == ChatSignal::Hidden) { return L"Safety hold"; }
     if (latch.kind == LatchKind::RestartGrace) { return L"Restart grace"; }
@@ -168,6 +169,7 @@ COLORREF ProviderColor(Provider provider) {
 }
 
 std::wstring LatchSecondaryText(const Latch& latch, ULONGLONG now) {
+    if (latch.kind == LatchKind::OpenAIBackground) { return L"Working"; }
     if (latch.in_grace_period) {
         return ReleaseCountdown(latch.expires_at, now);
     }
@@ -189,7 +191,8 @@ std::wstring LatchSecondaryText(const Latch& latch, ULONGLONG now) {
 const wchar_t* ProviderTrackingStatus(Provider provider, DetectionMode mode, const std::vector<Latch>& latches) {
     bool grace = false;
     for (const auto& latch : latches) {
-        if (latch.provider != provider || latch.kind == LatchKind::External) { continue; }
+        if (latch.provider != provider || latch.kind == LatchKind::External ||
+            latch.kind == LatchKind::OpenAIBackground) { continue; }
         if (!latch.in_grace_period) { return mode == DetectionMode::Open ? L"OPEN" : L"RUNNING"; }
         grace = true;
     }
@@ -658,7 +661,8 @@ void DashboardControls::Update(const DashboardState& state) {
         detail += state_.active && state_.keep_display_on ? L"Display request failed" : L"Display release failed";
         detail += L" (error " + std::to_wstring(state_.display_request_error) + L"). Retrying.";
     } else if (state_.active) {
-        const Latch* final = state_.manual_active ? nullptr : FinalGrace(state_.latches);
+        const Latch* final = state_.manual_active || state_.openai_background_pending
+            ? nullptr : FinalGrace(state_.latches);
         title = final ? ReleaseCountdown(final->expires_at, state_.now) : L"Sleep protection is on";
         if (final) {
             detail = L"Protection ends if no new work starts. ";

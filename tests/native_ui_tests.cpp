@@ -1,5 +1,6 @@
 #include "ui.h"
 #include "dashboard_capture.h"
+#include "latch_registry.h"
 #include "win_util.h"
 #include "wake_sessions.h"
 
@@ -558,6 +559,10 @@ bool RunDashboardContractTests(const std::wstring& output_directory) {
                 summary.settings.cursor_mode = DetectionMode::Open;
                 summary.latches = {last, first};
                 CHECK(refresh() && WindowText(title) == L"Releasing in 9m 59s");
+                summary.openai_background_pending = true;
+                CHECK(refresh() && WindowText(title) == L"Sleep protection is on");
+                summary.openai_background_pending = false;
+                CHECK(refresh() && WindowText(title) == L"Releasing in 9m 59s");
                 CHECK((GetWindowLongPtrW(reasons, GWL_STYLE) & WS_VISIBLE) != 0);
                 CHECK((GetWindowLongPtrW(GetDlgItem(parent, 95), GWL_STYLE) & WS_VISIBLE) == 0);
                 CHECK(CellText(reasons, 1, 2) == L"Releasing in 1m 59s");
@@ -634,6 +639,18 @@ bool RunDashboardContractTests(const std::wstring& output_directory) {
                 state.latches[3].label = L"Cursor · release grace"; state.latches[3].provider = Provider::Cursor;
                 state.latches[3].in_grace_period = true; state.latches[3].expires_at = state.now + 120000;
                 CHECK(ExportDashboardScreenshots(state, JoinPath(root, L"busy"), dpi));
+                LatchRegistry fallback;
+                fallback.ReconcileOpenAIBackground(true, state.now + 4000, state.now);
+                state.manual_active = false;
+                state.manual_deadline = 0;
+                state.signals = {};
+                state.latches = fallback.ActivitySnapshot();
+                controls.Update(state);
+                CHECK(ListView_GetItemCount(reasons) == 1);
+                CHECK(CellText(reasons, 0, 0) == L"OpenAI · background activity");
+                CHECK(CellText(reasons, 0, 1) == L"Unclassified");
+                CHECK(CellText(reasons, 0, 2) == L"Working");
+                CHECK(ExportDashboardScreenshots(state, JoinPath(root, L"unclassified"), dpi));
             }
             DestroyWindow(parent);
         }

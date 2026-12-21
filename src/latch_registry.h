@@ -30,6 +30,7 @@ public:
     bool RemoveByKind(LatchKind kind);
     bool RemoveAutomaticByProvider(Provider provider);
     bool HasAutomaticWork(Provider provider) const;
+    void ReconcileOpenAIBackground(bool both_tasks, ULONGLONG until, ULONGLONG now);
     bool Expire(ULONGLONG now);
     void Clear();
 

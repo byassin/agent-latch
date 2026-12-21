@@ -16,6 +16,7 @@
 #include <array>
 #include <cwchar>
 #include <sstream>
+#include <string_view>
 #include <vector>
 
 namespace agent_latch {
@@ -170,11 +171,13 @@ UiAction MenuToAction(UINT command) {
 
 std::wstring LatchDiagnosticDetail(const std::vector<Latch>& latches) {
     std::size_t instances = 0;
-    std::vector<Provider> providers;
+    std::vector<std::wstring_view> providers;
     for (const Latch& latch : latches) {
         instances += latch.instance_count;
-        if (std::find(providers.begin(), providers.end(), latch.provider) == providers.end()) {
-            providers.push_back(latch.provider);
+        const std::wstring_view name = latch.kind == LatchKind::OpenAIBackground
+                                       ? L"OpenAI" : ProviderShortName(latch.provider);
+        if (std::find(providers.begin(), providers.end(), name) == providers.end()) {
+            providers.push_back(name);
         }
     }
     std::wostringstream detail;
@@ -185,7 +188,7 @@ std::wstring LatchDiagnosticDetail(const std::vector<Latch>& latches) {
             if (index > 0) {
                 detail << L',';
             }
-            detail << ProviderShortName(providers[index]);
+            detail << providers[index];
         }
     }
     for (const Latch& latch : latches) {
@@ -427,6 +430,7 @@ DashboardState AgentLatchApp::DashboardSnapshot() const {
     state.manual_active = manual_.Active();
     state.manual_deadline = manual_.Deadline();
     state.now = GetTickCount64();
+    state.openai_background_pending = detector_.UnclassifiedOpenAIUntil() > state.now;
     state.latches = latches_.ActivitySnapshot();
     state.settings = settings_;
     state.signals = signals_;
@@ -599,6 +603,11 @@ void AgentLatchApp::Tick(bool scan_agents) {
         settings_.RefreshIntegrationStatus();
         UpdateDetectorLatches();
     }
+    // Also reconcile on hook-only ticks, before deciding the power request.
+    // A handoff must neither briefly release protection nor claim two sources.
+    latches_.ReconcileOpenAIBackground(
+        settings_.codex_mode == DetectionMode::Tasks && settings_.chatgpt_mode == DetectionMode::Tasks,
+        detector_.UnclassifiedOpenAIUntil(), GetTickCount64());
     ReconcilePowerState();
     UpdateTrayIcon();
     controls_.Update(DashboardSnapshot());

@@ -62,6 +62,7 @@ public:
     std::vector<DetectionResult> Scan(ULONGLONG now, const Settings& settings);
     OpenAIActivitySnapshot ComposerSnapshot() const { return openai_probe_.Snapshot().codex; }
     OpenAIActivitySnapshot ChatGPTSnapshot() const { return openai_probe_.Snapshot().chatgpt; }
+    ULONGLONG UnclassifiedOpenAIUntil() const { return unclassified_openai_until_; }
 
 private:
     friend bool RunAgentDetectorSelfTests();
@@ -86,7 +87,9 @@ private:
     std::vector<std::wstring> codex_candidate_paths_;
     std::vector<std::wstring> active_codex_ids_;
     ULONGLONG last_chat_response_{0};
+    bool last_chat_background_{false};
     ULONGLONG chat_disabled_at_{0};
+    ULONGLONG unclassified_openai_until_{0};
     ULONGLONG next_codex_discovery_at_{0};
     OpenAIUnifiedActivityProbe openai_probe_;
 };

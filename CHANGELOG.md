@@ -2,6 +2,12 @@
 
 All notable changes to AgentLatch will be documented here.
 
+## [0.7.3] - 2026-12-20
+
+- Recognize a reply that starts after leaving an idle ChatGPT conversation, while its sidebar row remains accessible.
+- Protect unclassified background work for up to ten minutes when both OpenAI providers use Tasks only. Ignore local Codex project rows and do not double-count work already covered by either provider.
+- Show the fallback separately in Overview, History and status reports. A different idle composer no longer cancels the safety hold on a previously matched background reply. Suppress the global release countdown while background work can take over.
+
 ## [0.7.2] - 2026-12-20
 
 - Follow a recognized ChatGPT reply in the Windows app sidebar when switching conversations. Show **Background** for confirmed work and a time-limited **Safety hold** if the previous reply disappears without an end signal.
@@ -318,7 +324,11 @@ Local-only build; first published as part of 0.3.0.
 - Per-provider controls, startup toggle, tray notifications, and crash-safe lease expiry.
 - x64 self-tests plus x64 and ARM64 continuous-integration builds.
 
-[Unreleased]: https://github.com/byassin/agent-latch/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/byassin/agent-latch/compare/v0.7.3...HEAD
+[0.7.3]: https://github.com/byassin/agent-latch/compare/v0.7.2...v0.7.3
+[0.7.2]: https://github.com/byassin/agent-latch/compare/v0.7.1...v0.7.2
+[0.7.1]: https://github.com/byassin/agent-latch/compare/v0.7.0...v0.7.1
+[0.7.0]: https://github.com/byassin/agent-latch/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/byassin/agent-latch/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/byassin/agent-latch/compare/v0.5.2...v0.6.0
 [0.2.4]: https://github.com/byassin/agent-latch/compare/v0.2.3...v0.2.4
