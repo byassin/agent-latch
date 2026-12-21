@@ -23,6 +23,10 @@ Activity is a live status list, not a selection box. Each row shows its source, 
 
 Some sources aggregate several tasks. The count is real detection metadata; it is not a list of individual task names. AgentLatch does not read chat prompts or responses, and does not invent missing task details. An Active status is not a task-completion estimate. A release-grace countdown describes protection timing only.
 
+## New in 0.7.2
+
+Overview counts matching Codex signals once. ChatGPT can show **Background** for an identified reply or **Safety hold** when the reply is no longer visible. See [tracking and release limits](INTEGRATIONS.md#openai-desktop-and-codex-cli).
+
 ## New in 0.7.1
 
 Use separate **ChatGPT** and **Codex** rows on **Agents** to set different tracking modes and release delays. **Health → Run check** distinguishes Codex approval from live signal delivery. [Verify both sources](INTEGRATIONS.md#verify-both-sources).

@@ -2,6 +2,13 @@
 
 All notable changes to AgentLatch will be documented here.
 
+## [0.7.2] - 2026-12-20
+
+- Follow a recognized ChatGPT reply in the Windows app sidebar when switching conversations. Show **Background** for confirmed work and a time-limited **Safety hold** if the previous reply disappears without an end signal.
+- Count a Codex hook and its matching task file once. A worker reported by both its parent and its own tool hook also counts once. Separate sessions retain independent protection.
+- Use the same reconciled counts on Overview, the tray, in History diagnostics and in status reports. Add `background_state` and `hidden_hold_seconds` to the ChatGPT report.
+- Refresh light and dark screenshots, troubleshooting guidance and automated coverage for overlapping signals and release deadlines.
+
 ## [0.7.1] - 2026-12-20
 
 - Track ChatGPT responses separately from Codex work, including independent activity rows, modes, restart protection and release delays. Existing profiles inherit the previous OpenAI settings.

@@ -1,8 +1,8 @@
 #ifndef AppVersion
-  #define AppVersion "0.7.1"
+  #define AppVersion "0.7.2"
 #endif
 #ifndef VersionInfoVersion
-  #define VersionInfoVersion "0.7.1.0"
+  #define VersionInfoVersion "0.7.2.0"
 #endif
 #ifndef Architecture
   #define Architecture "x64"

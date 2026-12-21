@@ -254,6 +254,22 @@ std::filesystem::path CodexSessionsRoot() {
     return std::filesystem::path(codex_home) / L"sessions";
 }
 
+// Desktop rollouts end in the UUID used by hook session_id. Never infer
+// identity from a workspace, timestamps, or arbitrary strings in a record.
+std::wstring RolloutSessionId(const std::filesystem::path& path) {
+    const auto stem = path.stem().wstring();
+    if (!stem.starts_with(L"rollout-") || stem.size() < 44 || stem[stem.size() - 37] != L'-') { return {}; }
+    auto id = stem.substr(stem.size() - 36);
+    for (std::size_t i = 0; i < id.size(); ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (id[i] != L'-') { return {}; }
+        } else if (!iswxdigit(id[i])) {
+            return {};
+        }
+    }
+    return id;
+}
+
 bool ReadFileLastWriteTime(const std::filesystem::path& path, ULONGLONG* write_time) {
     if (write_time == nullptr) {
         return false;
@@ -440,6 +456,7 @@ unsigned int AgentDetector::ScanCodexDesktopSessions(ULONGLONG now, ULONGLONG de
 
 unsigned int AgentDetector::ScanCodexSessionDirectory(
     ULONGLONG now, ULONGLONG desktop_creation_time, const std::wstring& directory) {
+    active_codex_ids_.clear();
     if (desktop_creation_time == 0) {
         codex_sessions_.clear();
         codex_candidate_paths_.clear();
@@ -489,6 +506,11 @@ unsigned int AgentDetector::ScanCodexSessionDirectory(
             metric = codex_sessions_.insert_or_assign(key, updated).first;
         }
         if (metric->second.active) {
+            auto id = RolloutSessionId(path);
+            if (!id.empty() && std::find(active_codex_ids_.begin(), active_codex_ids_.end(), id) != active_codex_ids_.end()) {
+                return;
+            }
+            active_codex_ids_.push_back(std::move(id));
             ++active_count;
         }
     };
@@ -525,22 +547,71 @@ void AgentDetector::ApplyProviderDelay(DetectionResult& result, ULONGLONG now, c
     if (settings.ProviderMode(provider) != DetectionMode::Tasks || !settings.UseProcessActivityFallback(provider)) {
         result.last_activity = 0;
     }
-    ApplyDetectionGrace(&result, now, settings.EffectiveDelay(provider));
+    // If both controls disappear without an end signal, the last confirmed
+    // response can cover a tab switch, never a fresh period on every poll.
+    const DWORD delay = result.chat_hidden ? settings.HiddenChatDelay() : settings.EffectiveDelay(provider);
+    ApplyDetectionGrace(&result, now, delay);
     // A longer setting can adjust a running countdown, but must never bring
     // back a finished task or replay activity collected in Off/Open mode.
-    if (!result.recently_active) { last_activity_.erase(index); }
+    if (!result.recently_active) {
+        last_activity_.erase(index);
+        if (provider == Provider::ChatGPT) {
+            last_chat_response_ = 0;
+            result.chat_hidden = false;
+        }
+    }
 }
 
 void AgentDetector::ApplyComposerActivity(DetectionResult& result, const OpenAIComposerSet& sample,
                                           unsigned int active_codex_tasks, ULONGLONG now, const Settings& settings) {
-    if (settings.ProviderMode(result.provider) != DetectionMode::Tasks) { return; }
-    const auto activity = result.provider == Provider::ChatGPT
+    const bool chat = result.provider == Provider::ChatGPT;
+    if (settings.ProviderMode(result.provider) != DetectionMode::Tasks || (chat && !result.running_instances)) {
+        if (chat) {
+            last_chat_response_ = 0;
+            chat_disabled_at_ = now;
+            last_activity_.erase(ProviderIndex(Provider::ChatGPT));
+        }
+        return;
+    }
+    auto activity = chat
                               ? ChatGPTActivity(sample.chatgpt, now, kOpenAIActivityMaximumAgeMilliseconds)
                               : CodexActivity(active_codex_tasks, sample.codex, now,
                                               kOpenAIActivityMaximumAgeMilliseconds);
+    if (chat) {
+        const auto observed = sample.chatgpt.observed_at;
+        const bool fresh = observed > chat_disabled_at_ && observed <= now &&
+            now - observed <= kOpenAIActivityMaximumAgeMilliseconds;
+        if (!fresh) { activity = {}; }
+        if (fresh && sample.background_chatgpt_responses) {
+            result.chat_background = true;
+            activity.active_instances += sample.background_chatgpt_responses;
+            activity.detail = L"ChatGPT background reply";
+        }
+        if (activity.active_instances) {
+            last_chat_response_ = observed;
+        } else if (fresh && (sample.background_chatgpt_completed ||
+                   (sample.chatgpt.surface == OpenAISurface::ChatGPT &&
+                    sample.chatgpt.state == OpenAIResponseState::Inactive))) {
+            // Switch from a hidden hold to ordinary release delay on explicit
+            // completion. Repeated idle observations never renew the deadline.
+            if (last_chat_response_ && last_chat_response_ <= observed) {
+                last_chat_response_ = 0;
+            }
+        } else {
+            // A reply may have started and left the visible pane entirely
+            // between two monitor ticks. Recover only positive evidence.
+            if (sample.HasRecentChatGPTResponse(now) && sample.recent_chatgpt_response_at > chat_disabled_at_ &&
+                sample.recent_chatgpt_response_at > last_chat_response_) {
+                last_chat_response_ = sample.recent_chatgpt_response_at;
+                last_activity_[ProviderIndex(Provider::ChatGPT)] = last_chat_response_;
+            }
+            result.chat_hidden = last_chat_response_ != 0;
+        }
+    }
     if (activity.active_instances > 0) {
-        last_activity_[ProviderIndex(result.provider)] = now;
-        ApplyOpenAIActivityToDetectionResult(&result, activity, now);
+        const auto at = chat ? last_chat_response_ : now;
+        last_activity_[ProviderIndex(result.provider)] = at;
+        ApplyOpenAIActivityToDetectionResult(&result, activity, at);
     }
 }
 
@@ -560,7 +631,7 @@ std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, const Settings& 
             }
         }
     }
-    openai_probe_.SetTargets(std::move(packaged_openai_process_ids));
+    openai_probe_.SetTargets(std::move(packaged_openai_process_ids), track_chat_tasks);
 
     ULONGLONG codex_desktop_creation_time = 0;
     for (const ProcessEntry& process : processes) {
@@ -661,6 +732,9 @@ std::vector<DetectionResult> AgentDetector::Scan(ULONGLONG now, const Settings& 
 
         if (provider == Provider::Codex || provider == Provider::ChatGPT) {
             ApplyComposerActivity(result, composer_sample, active_codex_tasks, now, settings);
+            if (provider == Provider::Codex && track_codex_tasks) {
+                result.codex_session_ids = active_codex_ids_;
+            }
         }
         ApplyProviderDelay(result, now, settings);
         if (result.activity_detail.empty()) {
@@ -747,6 +821,52 @@ bool RunAgentDetectorSelfTests() {
             !scan(code, 93000, 2, true).recently_active) { return false; }
         settings.chatgpt_mode = DetectionMode::Tasks;
         if (scan(chat, 94000, 2, false).recently_active) { return false; }
+    }
+    {
+        // A matched sidebar row is positive evidence even when only Codex
+        // is visible. Missing controls are not a fresh reply or a completion.
+        AgentDetector detector;
+        Settings settings;
+        OpenAIComposerSet signals;
+        const auto scan = [&](ULONGLONG now, unsigned int processes = 1) {
+            DetectionResult result;
+            result.provider = Provider::ChatGPT;
+            result.running_instances = processes;
+            detector.ApplyComposerActivity(result, signals, 3, now, settings);
+            detector.ApplyProviderDelay(result, now, settings);
+            return result;
+        };
+        signals.codex = {OpenAIResponseState::Responding, OpenAISurface::Codex, 1000};
+        if (scan(1000).recently_active) { return false; }
+        signals.chatgpt = {OpenAIResponseState::Responding, OpenAISurface::ChatGPT, 2000};
+        if (!scan(2000).recently_active) { return false; }
+        signals.chatgpt = {OpenAIResponseState::Unknown, OpenAISurface::Unknown, 4000};
+        signals.background_chatgpt_responses = 1;
+        if (!scan(4000).chat_background) { return false; }
+        signals.chatgpt.observed_at = 700000;
+        if (scan(700000).in_grace_period || scan(700000).active_task_instances != 1) { return false; }
+        // A stale worker snapshot must not renew a hidden hold.
+        auto lost = scan(710000);
+        if (!lost.chat_hidden || !lost.in_grace_period || lost.grace_remaining_milliseconds != 590000) { return false; }
+        signals.background_chatgpt_responses = 0;
+        signals.chatgpt.observed_at = 720000;
+        signals.background_chatgpt_completed = true;
+        auto ended = scan(720000);
+        if (ended.chat_hidden || !ended.in_grace_period || ended.grace_remaining_milliseconds != 160000) { return false; }
+        signals = {};
+        if (scan(880000).recently_active) { return false; }
+        signals.recent_chatgpt_response_at = 889000;
+        if (!scan(890000).chat_hidden || scan(1489000).recently_active || scan(1490000).recently_active) { return false; }
+        settings.SetProviderDelay(Provider::ChatGPT, 30);
+        signals.recent_chatgpt_response_at = 1500000;
+        if (scan(1501000).grace_remaining_milliseconds != 29000 || scan(1530000).recently_active) { return false; }
+        signals.recent_chatgpt_response_at = 1540000;
+        if (!scan(1541000).recently_active || scan(1542000, 0).recently_active || scan(1543000).recently_active) { return false; }
+        signals.recent_chatgpt_response_at = 1550000;
+        settings.chatgpt_mode = DetectionMode::Off;
+        if (scan(1551000).recently_active) { return false; }
+        settings.chatgpt_mode = DetectionMode::Tasks;
+        if (scan(1552000).recently_active) { return false; }
     }
     struct LifecycleCase { std::string_view json; CodexSessionLifecycle expected; };
     constexpr LifecycleCase lifecycle_cases[] = {
@@ -841,7 +961,8 @@ bool RunAgentDetectorSelfTests() {
         }
         // Drive the real cached scanner in an isolated directory. Independent
         // background work must outlive its parent, then release on completion.
-        const auto worker = old_session.parent_path() / L"worker.jsonl";
+        const auto worker = old_session.parent_path() /
+            L"rollout-2026-12-20T18-22-00-12345678-1234-1234-1234-1234567890ab.jsonl";
         const auto append = [](const std::filesystem::path& path, bool active) {
             std::ofstream stream(path, std::ios::binary | std::ios::app);
             stream << (active ? R"({"type":"event_msg","payload":{"type":"task_started"}})" :
@@ -854,7 +975,12 @@ bool RunAgentDetectorSelfTests() {
         };
         if (scan(1000) != 2) { throw std::runtime_error("Codex parent/worker start"); }
         append(old_session, false);
-        if (scan(1001) != 1) { throw std::runtime_error("Codex background retention"); }
+        if (scan(1001) != 1 || detector.active_codex_ids_.size() != 1 ||
+            detector.active_codex_ids_[0] != L"12345678-1234-1234-1234-1234567890ab" ||
+            !RolloutSessionId(old_session).empty() ||
+            !RolloutSessionId(L"rollout-12345678-1234-1234-1234-1234567890XX.jsonl").empty()) {
+            throw std::runtime_error("Codex background identity and retention");
+        }
         // Active files remain watched even outside the 64-file discovery cap.
         for (int index = 0; index < 70; ++index) {
             append(old_session.parent_path() / (L"finished-" + std::to_wstring(index) + L".jsonl"), false);

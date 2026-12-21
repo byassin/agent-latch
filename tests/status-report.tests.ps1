@@ -10,6 +10,7 @@ if($codex.Count -ne 1 -or $codex[0].instances -ne 3 -or $codex[0].grace_sources 
 if($codex[0].composer_state -ne 'idle'){throw 'Composer state missing'}
 if($codex[0].hook_activity_this_run -ne $true){throw 'Current hook activity missing'}
 $chat=@($report.providers | Where-Object key -eq chatgpt)
+if($chat[0].hidden_hold_seconds -ne 30 -or $chat[0].background_state -ne 'none'){throw 'ChatGPT hidden reply policy missing'}
 if($chat.Count -ne 1 -or $chat[0].composer_state -ne 'responding' -or $chat[0].sources -ne 1 -or
    $chat[0].instances -ne 1 -or $chat[0].release_delay_seconds -ne 30 -or $chat[0].grace_sources -ne 0){
     throw 'ChatGPT must report its own response state, counts and release delay'

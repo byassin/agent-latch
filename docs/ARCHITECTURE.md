@@ -2,7 +2,7 @@
 
 Power-state changes are logged immediately. An unchanged state is sampled again about every 15 minutes on a monitor tick. The timeline uses repeat samples to refresh the last known observation, not as evidence of a new on/off transition.
 
-Architecture for **AgentLatch 0.7.1**; see [review scope and limitations](REVIEW.md). Local tests use isolated fixtures rather than modifying the installed user's instance.
+Architecture for **AgentLatch 0.7.2**; see [review scope and limitations](REVIEW.md). Local tests use isolated fixtures rather than modifying the installed user's instance.
 
 AgentLatch is one native Win32 executable running in two lightweight modes: the tray application and a blocking companion watchdog. It has no service, web runtime, administrator requirement, or elevated component.
 
@@ -79,8 +79,12 @@ The shared UI Automation worker polls roughly every two seconds when either desk
 
 A recognized enabled Stop indicates a response. Send or a disabled action indicates idle; repeated disabled labels support localized controls. Idle panes do not mask a responding pane. Changing target processes resets the learned labels. Unknown samples and samples older than four seconds do not refresh activity. Hidden or virtualized composers, unsupported labels and changed UI markup can leave replies undetected.
 
-- **ChatGPT** counts identified responding ChatGPT composers only. It needs no hook, CLI metrics or Codex session files. Multiple identified replies can contribute to the ChatGPT row alongside Codex work.
+- **ChatGPT** combines identified responding composers and previously identified sidebar rows with a live Working status. The worker correlates UI Automation runtime IDs in memory. An arbitrary busy row, shell activity or Codex file cannot start a ChatGPT latch. A lost row is not a confirmed completion. The detector applies a bounded hidden hold from the last positive sample (Default: at least 600 seconds; explicit delay: that delay). An idle or completed response uses normal release policy. Expired, disabled or missing-process state cannot extend a hold.
+
+While ChatGPT is in Tasks mode the worker checks one known idle Send control at 250 ms intervals between normal scans. A change triggers a fresh scan. A positive response may bridge monitor ticks for four seconds; the time comes from the observation, not when the monitor polls. A selected regular-chat row can be linked to its Working indicator or a just-observed idle row can start working as it moves into the background. The same exposed row must keep reporting work; two non-working observations end the binding. Losing the row drops identification. A continuously hidden binding is limited to one hour since last being visible; process or mode changes clear it. The shared editor label plus a neutral Stop on a selected working project row is treated as an ambiguous OpenAI response, not an extra ChatGPT reply.
 - **Codex** uses active session counts first, then identified Codex composers. A newer primary-button signature with a non-product Document and explicit Stop can contribute one unclassified OpenAI fallback on the Codex side only. It never creates a second ChatGPT latch. Counts represent observed sources, not a complete inventory of conversations.
+
+`LatchRegistry::ActivitySnapshot()` projects the raw leases into the single view used for the dashboard, tray counts, diagnostics and report. Match `rollout-…-<uuid>.jsonl` to foreground hook IDs or worker suffixes. Unidentified files retain their own counts; anonymous composer activity is a fallback to foreground hooks. Hook workers keep distinct parent namespaces. If an active Codex source remains, hide stale release rows. With only settling sources left, show the later deadline. `IsActive()`, expiry and restart handling still use the original registry.
 
 ### Release policy
 

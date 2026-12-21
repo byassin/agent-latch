@@ -64,8 +64,12 @@ std::string BuildStatusReport(const StatusReportState& report) {
     for (std::size_t index = 0; index < providers.size(); ++index) {
         const auto provider = providers[index];
         unsigned int sources = 0, grace = 0;
+        ChatSignal chat_signal = ChatSignal::None;
         ULONGLONG instances = 0;
         for (const auto& latch : state.latches) {
+            if (latch.provider == Provider::ChatGPT && latch.kind == LatchKind::Detector) {
+                chat_signal = latch.chat_signal;
+            }
             if (latch.provider == provider) { ++sources; instances += latch.instance_count; grace += latch.in_grace_period ? 1 : 0; }
         }
         out << "    {\"key\": " << JsonString(ProviderKey(provider)) << ", \"mode\": ";
@@ -79,6 +83,11 @@ std::string BuildStatusReport(const StatusReportState& report) {
         out << ", \"sources\": " << sources << ", \"instances\": " << instances << ", \"grace_sources\": " << grace;
         if (provider == Provider::Codex || provider == Provider::ChatGPT) {
             out << ", \"composer_state\": \"" << ComposerStatus(report, provider) << '"';
+        }
+        if (provider == Provider::ChatGPT) {
+            out << ", \"background_state\": \"" << (chat_signal == ChatSignal::Background ? "working" :
+                    chat_signal == ChatSignal::Hidden ? "safety_hold" : "none")
+                << "\", \"hidden_hold_seconds\": " << state.settings.HiddenChatDelay();
         }
         if (provider == Provider::Codex || provider == Provider::ClaudeCode) {
             const bool codex = provider == Provider::Codex;

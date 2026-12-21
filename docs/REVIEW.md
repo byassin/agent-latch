@@ -1,5 +1,9 @@
 # Source review and improvements
 
+## 2026-12-20 · 0.7.2
+
+Live checks on the previous build saw a regular ChatGPT reply and Codex latches together, and confirmed that visible response controls could disappear or change during a switch. Codex also reported the same task through lifecycle hooks and the session scanner. The 0.7.2 probe classified a selected working Codex project correctly in repeated live samples even with a shared ChatGPT editor label. End-to-end tracking of every hidden conversation remains unverified. Regression tests cover exact matches, distinct sessions, parent/child aliases, disappearance, grace and completion. A sidebar identity is local to an exposed control, not a durable conversation identifier. The sidebar can be missing or rebuilt, and an entirely unobserved reply cannot be guaranteed. [Verify both agents](INTEGRATIONS.md#verify-both-sources).
+
 ## 2026-12-20 · 0.7.1
 
 The follow-up separates three questions: does the command match, does Codex trust it, and has work actually arrived? The packaged runtime check identified pending approvals even though all nine definitions matched. It does not approve them. The installer preserves equivalent existing definitions and repairs outdated commands in place.

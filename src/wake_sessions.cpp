@@ -112,7 +112,80 @@ ULONGLONG UtcMilliseconds() {
     return value.QuadPart / 10000;
 }
 
+namespace {
+bool TestCodexActivitySnapshot() {
+    constexpr auto codex = Provider::Codex;
+    LatchRegistry work;
+    const auto detect = [&](unsigned int count, const std::vector<std::wstring>& ids) {
+        return work.Upsert(L"detector:codex", codex, LatchKind::Detector, L"Codex task", L"",
+                           1000, 0, count, false, {}, ids);
+    };
+    const auto hook = [&](const std::wstring& id) {
+        work.Upsert(L"codex:" + id, codex, LatchKind::Hook, L"Codex", L"", 1000, 60000);
+    };
+    // A file arriving before the hook must lose just the overlapping
+    // instance. A replacement at the same count can change that overlap.
+    detect(1, {L"one"});
+    hook(L"one");
+    auto rows = work.ActivitySnapshot();
+    if (rows.size() != 1 || rows.front().kind != LatchKind::Hook ||
+        work.ActiveInstanceCount() != 1 || work.Snapshot().size() != 2 ||
+        !detect(1, {L"one-more"}) || work.ActiveInstanceCount() != 2) { return false; }
+    hook(L"one:worker");
+    detect(4, {L"one", L"worker", L"two", L""});
+    rows = work.ActivitySnapshot();
+    if (rows.size() != 3 || rows.back().instance_count != 2 ||
+        !rows.back().codex_session_ids.empty() || work.ActiveInstanceCount() != 4 ||
+        work.Find(L"detector:codex")->instance_count != 4) { return false; }
+    // Some worker events use the worker's own session as the primary ID.
+    hook(L"worker");
+    if (work.ActiveInstanceCount() != 4 || work.Size() != 4) { return false; }
+    hook(L"another:worker");
+    if (work.ActiveInstanceCount() != 5 || !work.EndCodexSession(L"codex:another") ||
+        work.ActiveInstanceCount() != 4 || !work.Remove(L"codex:worker")) { return false; }
+    // The worker must not suppress a distinct foreground turn. Anonymous
+    // fallback adds only replies not accounted for by foreground hooks.
+    work.Remove(L"codex:one");
+    detect(1, {L"one"});
+    if (work.ActiveInstanceCount() != 2) { return false; }
+    detect(1, {});
+    if (work.ActiveInstanceCount() != 2) { return false; }
+    hook(L"one");
+    if (work.ActiveInstanceCount() != 2) { return false; }
+    detect(2, {});
+    if (work.ActiveInstanceCount() != 3) { return false; }
+    detect(1, {L"one"});
+    work.Upsert(L"detector:chatgpt", Provider::ChatGPT, LatchKind::Detector, L"Reply", L"", 1000, 0);
+    if (!work.EndCodexSession(L"codex:one") || work.ActiveInstanceCount() != 2 ||
+        !work.HasAutomaticWork(codex)) { return false; }
+
+    // Real expirations still drive protection. Never show a second Codex
+    // countdown underneath work, or shorten the longer one after Stop.
+    Settings settings;
+    if (!HoldFinalHookRelease(work, codex, 2000, settings) || work.ActivitySnapshot().size() != 2 ||
+        work.Size() != 3) { return false; }
+    work.Upsert(L"detector:codex", codex, LatchKind::Detector, L"Delay", L"", 2000, 30000, 1, true);
+    rows = work.ActivitySnapshot();
+    if (rows.size() != 2 || rows.back().expires_at != 32000 ||
+        !work.Expire(7000) || work.ActiveInstanceCount() != 2) { return false; }
+    hook(L"next");
+    rows = work.ActivitySnapshot();
+    if (rows.size() != 2 || rows.front().kind != LatchKind::Hook ||
+        rows.back().provider != Provider::ChatGPT) { return false; }
+    work.Remove(L"codex:next");
+    settings.SetProviderDelay(codex, 60);
+    if (!HoldFinalHookRelease(work, codex, 8000, settings)) { return false; }
+    rows = work.ActivitySnapshot();
+    if (rows.size() != 2 || rows.back().expires_at != 68000 || !work.Expire(32000) ||
+        work.ActiveInstanceCount() != 2 || !work.Expire(68000) || work.HasAutomaticWork(codex) ||
+        !work.HasAutomaticWork(Provider::ChatGPT)) { return false; }
+    work.Remove(L"detector:chatgpt");
+    return !work.IsActive();
+}
+}  // namespace
+
 bool RunWakeSessionSelfTests() {
+    if (!TestCodexActivitySnapshot()) { return false; }
     if (ManualHoursFromDialogResult(0) != 0 || ManualHoursFromDialogResult(IDCANCEL) != 0 ||
         ManualHoursFromDialogResult(IDOK) != 0 || ManualHoursFromDialogResult(-1) != 0 ||
         ManualHoursFromDialogResult(1000) != 0 || ManualHoursFromDialogResult(1001) != 1 ||

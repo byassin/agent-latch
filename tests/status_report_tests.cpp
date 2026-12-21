@@ -22,6 +22,7 @@ bool RunStatusReportSelfTests(const std::wstring& output_directory) {
     report.request_available = report.system_request_set = true;
     Latch private_latch;
     private_latch.turn_id = L"SECRET_TURN_ID";
+    private_latch.codex_session_ids = {L"SECRET_DETECTOR_SESSION"};
     private_latch.provider = Provider::Codex; private_latch.instance_count = 3; private_latch.in_grace_period = true;
     private_latch.id = L"SECRET_SESSION_ID"; private_latch.label = L"SECRET_PROMPT"; private_latch.detail = L"SECRET_PATH";
     report.dashboard.latches.push_back(private_latch);
@@ -41,6 +42,11 @@ bool RunStatusReportSelfTests(const std::wstring& output_directory) {
     chat.provider = Provider::ChatGPT;
     chat.kind = LatchKind::Detector;
     report.dashboard.latches.push_back(chat);
+    report.dashboard.latches.back().chat_signal = ChatSignal::Hidden;
+    CHECK_REPORT(BuildStatusReport(report).find("\"background_state\": \"safety_hold\"") != std::string::npos);
+    report.dashboard.latches.back().chat_signal = ChatSignal::Background;
+    CHECK_REPORT(BuildStatusReport(report).find("\"background_state\": \"working\"") != std::string::npos);
+    report.dashboard.latches.back().chat_signal = ChatSignal::None;
     CHECK_REPORT(json.find("SECRET") == std::string::npos);
     CHECK_REPORT(json.find("\"remaining_seconds\": 2") != std::string::npos);
     CHECK_REPORT(json.find("\"instances\": 3, \"grace_sources\": 1") != std::string::npos);
